@@ -10,11 +10,12 @@
 - Prototype: isometric camera (4 angles, zoom), terrain/road/vehicle/building rendering, day/night, tools (road, zone, bulldoze, terraform).
 
 ## Phase 1 — Technical spike (de-risk)
+- **First: the ground-level road system** per [09 — Road system](09-road-system.md) (geometry → lanes & rules → zones & props).
 - **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
 - Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
 - Shadow proxies; depth of field.
-- Road network: multiple kinds (street/avenue/one-way/highway), elevated & underground levels, proper intersection meshes.
-- Traffic: signals, multi-lane, lane changes; 50k-vehicle stress test.
+- Traffic stress test: 50k vehicles on the new network.
+- Later in the phase: elevated & underground levels, bridges, tunnels.
 - Chunked terrain + GPU height texture + terraform compute.
 - Save/load (persistent state; derived state rebuilt).
 
