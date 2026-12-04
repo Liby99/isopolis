@@ -137,8 +137,13 @@ Only a subset is editable in the first milestones (crosswalks, junction control,
 
 ## 10. Terrain
 
-- Roads grade the terrain under their footprint: they flatten across the road and smooth along it, within a max grade per base.
-- Cells next to roads are blended to the new heights. This replaces the prototype's floating roads.
+The terrain is a heightmap on cell corners, so each cell is drawn from its four corner heights. Roads follow rules that keep every cell under them a true plane, so the ground never pokes through a road or leaves it floating:
+
+- **Only orthogonal roads climb.** A straight road along an axis may slope along its own direction, never across it (the ground's slope under it is parallel to the road). Each segment stores an elevation profile: the ground along it, smoothed, limited to the base's max grade.
+- **Grade changes only on cell-corner lines.** Profile kinks fall on the lines between cells, never mid-cell. Next to a node at a cell center, the road stays level for half a cell.
+- **Diagonal and curved roads are level.** They take the height of the road they start from, or the mean ground height. The tool cuts or fills up to 4 m to level the ground; beyond that it refuses ("needs level ground"). Every corner of every cell they touch is leveled.
+- **Junctions are level pads.** Roads stay level for 24 m from a junction (extended to the next cell-corner line) before climbing. A new crossing a level road creates takes that road's height, and the crossed road is reshaped around it.
+- **Grading:** corners under a road's full width (plus a 3 m shoulder) are set just below the road surface. Within 5 cells, surrounding ground is limited to a 1:1.7 embankment slope above or below the road, so cuts and fills never form walls.
 
 ## 11. Persistence (sketch)
 

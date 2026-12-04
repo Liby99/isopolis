@@ -59,9 +59,23 @@ pub fn plan_drag(net: &RoadNetwork, catalog: &RoadCatalog, input: &DragInput) ->
     }
     let (diag, dlen, axis, alen) = decompose(v);
     let tiny = CELL * 0.75;
-    // Longer run first.
-    let (d0, d1, first_len) = if dlen >= alen { (diag, axis, dlen) } else { (axis, diag, alen) };
-    let second_len = if dlen >= alen { alen } else { dlen };
+    // Longer run first, unless the drag starts on an existing node that only
+    // the other direction can leave from (so the new road stays connected).
+    let (mut d0, mut d1, mut first_len) = if dlen >= alen { (diag, axis, dlen) } else { (axis, diag, alen) };
+    let mut second_len = if dlen >= alen { alen } else { dlen };
+    if second_len >= tiny {
+        let near = net
+            .nodes()
+            .filter(|(_, n)| n.pos.world().distance(input.start) < CELL * 0.6)
+            .min_by(|a, b| a.1.pos.world().distance(input.start).total_cmp(&b.1.pos.world().distance(input.start)));
+        if let Some((_, n)) = near
+            && !on_centerline(n.pos, width, d0)
+            && on_centerline(n.pos, width, d1)
+        {
+            std::mem::swap(&mut d0, &mut d1);
+            std::mem::swap(&mut first_len, &mut second_len);
+        }
+    }
     let a = start_point(net, input.start, width, d0);
 
     if second_len < tiny {

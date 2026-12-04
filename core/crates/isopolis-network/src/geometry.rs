@@ -486,7 +486,9 @@ impl NetworkGeometry {
                     l.max(r)
                 })
                 .fold(0.0, f32::max)
-                + MARGIN;
+                // Level roads (diagonals, curves) cross cells at an angle: level every
+                // corner of every cell they touch, so no cell straddles the road edge.
+                + if net.must_be_level(*id) { CELL * std::f32::consts::SQRT_2 } else { MARGIN };
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
             for c in &sg.line {
                 lo = lo.min(c.p);
@@ -661,14 +663,15 @@ impl NetworkGeometry {
                 _ => {}
             }
         }
-        // Leftover staircase triangles on straight diagonals.
+        // Leftover staircase triangles on straight diagonals: paved over where the
+        // edge is a sidewalk (urban plazas); elsewhere they stay graded ground.
         if seg.shape == Shape::Straight && sg.content_f > 0.9 {
             let a = sg.line[0].p;
             let d = sg.line[0].dir;
             let n = d.perp();
             let (ol, or) = secs[0].extents();
-            let fill_l = if secs[0].has_sidewalk(true) { Some(StripKind::Sidewalk) } else { secs[0].outer_strip(true) };
-            let fill_r = if secs[0].has_sidewalk(false) { Some(StripKind::Sidewalk) } else { secs[0].outer_strip(false) };
+            let fill_l = secs[0].has_sidewalk(true).then_some(StripKind::Sidewalk);
+            let fill_r = secs[0].has_sidewalk(false).then_some(StripKind::Sidewalk);
             for c in &sg.footprint {
                 if self.nodes.values().any(|j| j.kind != NodeKind::Pass && j.footprint.contains(c)) {
                     continue;

@@ -31,6 +31,8 @@ pub enum CommandError {
     Underwater(Cell),
     #[error("terrain too steep at {0:?}")]
     TooSteep(Cell),
+    #[error("diagonal and curved roads need level ground (too much cut or fill near {0:?})")]
+    NeedsLevelGround(Cell),
     #[error("not enough funds: need {need}, have {have}")]
     InsufficientFunds { need: i64, have: i64 },
     #[error("nothing to do")]

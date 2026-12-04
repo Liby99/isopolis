@@ -38,6 +38,8 @@ pub enum NetworkError {
     Overlap(Cell),
     #[error("junctions are too close together near {0:?}")]
     JunctionTooClose(Cell),
+    #[error("diagonal and curved roads must be level, but this one would meet roads at different heights")]
+    NotLevel,
     #[error("unknown road preset {0}")]
     UnknownPreset(String),
 }

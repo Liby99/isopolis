@@ -7,7 +7,7 @@ use crate::NetworkError;
 use glam::Vec2;
 use isopolis_geom::{CELL, Cell, Dir8};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type NodeId = u32;
 pub type SegmentId = u32;
@@ -48,6 +48,10 @@ pub struct Segment {
 
 /// Spacing of elevation profile samples (m).
 pub const PROFILE_STEP: f32 = HALF;
+/// Roads stay level this far (m) from a junction pad before climbing.
+pub const JUNCTION_FLAT: f32 = 3.0 * HALF;
+/// Elevation difference (m) still considered level.
+pub const LEVEL_TOLERANCE: f32 = 0.05;
 
 /// A road piece to add, in lattice coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,7 +127,8 @@ pub fn shape_centerline(a: Vec2, b: Vec2, shape: Shape) -> Vec<CenterPoint> {
     match shape {
         Shape::Straight => {
             let d = (b - a).normalize_or(Vec2::X);
-            let n = ((b - a).length() / CELL).ceil().max(1.0) as usize;
+            // Every lattice step, so the deck has a vertex at each profile knot.
+            let n = ((b - a).length() / HALF).round().max(1.0) as usize;
             for i in 0..=n {
                 pts.push((a.lerp(b, i as f32 / n as f32), d));
             }
@@ -319,13 +324,52 @@ impl RoadNetwork {
         sg.profile.windows(2).map(|w| (w[1] - w[0]).abs() / ds).fold(0.0, f32::max)
     }
 
-    /// Fit a segment's elevation profile to the ground: sample `ground` along the
-    /// centerline, pin the ends to the node elevations, and smooth so the road
-    /// follows the land in gentle grades instead of cutting straight through it.
-    fn fit_profile(&mut self, seg: SegmentId, ground: impl Fn(Vec2) -> f32, max_grade: f32) {
+    /// Whether a segment must be level: diagonals and curves (see `docs/09-road-system.md`,
+    /// "Slopes"). Only orthogonal straight roads may climb.
+    pub fn must_be_level(&self, seg: SegmentId) -> bool {
+        let sg = &self.segments[&seg];
+        match sg.shape {
+            Shape::Straight => self.nodes[&sg.a].pos.dir_to(self.nodes[&sg.b].pos).is_none_or(|(d, _)| d.is_diagonal()),
+            Shape::Curve { .. } => true,
+        }
+    }
+
+    /// Whether the geometry layer will build a junction pad at a node: 3+ legs,
+    /// or 2 legs that bend or change preset.
+    pub fn node_is_junction(&self, n: NodeId) -> bool {
+        let segs = self.node_segments(n);
+        match segs.len() {
+            0 | 1 => false,
+            2 => {
+                let (s1, s2) = (segs[0], segs[1]);
+                self.dir_from(s1, n) != self.dir_from(s2, n).opposite() || self.segments[&s1].preset != self.segments[&s2].preset
+            }
+            _ => true,
+        }
+    }
+
+    /// Surface elevation of the road network at a lattice point, if a road is there.
+    fn surface_at(&self, p: HalfPos) -> Option<f32> {
+        if let Some(n) = self.by_pos.get(&p) {
+            return Some(self.nodes[n].elevation);
+        }
+        let (sid, c, e, _) = self
+            .straight_lines()
+            .into_iter()
+            .find(|&(_, c, e, m)| c.dir_to(p).is_some_and(|(dd, k)| dd == e && k > 0 && k < m))?;
+        let len = self.centerline(sid).last().map(|c| c.s).unwrap_or(0.0);
+        let s = c.world().distance(p.world());
+        let _ = e;
+        Some(self.elevation_at(sid, s, len))
+    }
+
+    /// First fit of a new segment's profile: the ground along it, smoothed,
+    /// with the ends pinned to the node elevations. [`Self::shape_profile`]
+    /// then applies the slope rules.
+    fn fit_profile(&mut self, seg: SegmentId, ground: impl Fn(Vec2) -> f32) {
         let line = self.centerline(seg);
         let len = line.last().map(|c| c.s).unwrap_or(0.0);
-        let n = ((len / PROFILE_STEP).ceil() as usize).max(1);
+        let n = ((len / PROFILE_STEP).round() as usize).max(1);
         let sg = &self.segments[&seg];
         let (za, zb) = (self.nodes[&sg.a].elevation, self.nodes[&sg.b].elevation);
         let mut z: Vec<f32> = (0..=n)
@@ -340,14 +384,79 @@ impl RoadNetwork {
                 z[i] = (prev[i - 1] + 2.0 * prev[i] + prev[i + 1]) * 0.25;
             }
         }
-        // Limit the grade (cut and fill), working in from both pinned ends.
+        self.segments.get_mut(&seg).expect("segment").profile = z;
+    }
+
+    /// Apply the slope rules to a segment's profile:
+    /// - diagonal and curved segments are level;
+    /// - orthogonal segments are level for [`JUNCTION_FLAT`] m next to junction
+    ///   pads, climb at most `max_grade`, and bend only on cell-corner lines,
+    ///   so the corner heightmap under them is exactly planar per cell.
+    fn shape_profile(&mut self, seg: SegmentId, max_grade: f32) {
+        let sg = &self.segments[&seg];
+        let (za, zb) = (self.nodes[&sg.a].elevation, self.nodes[&sg.b].elevation);
+        let len = self.centerline(seg).last().map(|c| c.s).unwrap_or(0.0);
+        let n = ((len / PROFILE_STEP).round() as usize).max(1);
+        let mut z = if sg.profile.len() == n + 1 {
+            sg.profile.clone()
+        } else {
+            (0..=n).map(|i| za + (zb - za) * i as f32 / n as f32).collect()
+        };
+        if self.must_be_level(seg) {
+            if (za - zb).abs() < LEVEL_TOLERANCE {
+                z.iter_mut().for_each(|v| *v = za);
+            }
+            self.segments.get_mut(&seg).expect("segment").profile = z;
+            return;
+        }
+        let ds = len / n as f32;
+        let (pa, pb) = (self.nodes[&sg.a].pos, self.nodes[&sg.b].pos);
+        let Some((dir, _)) = pa.dir_to(pb) else { return };
+        let (dx, dy) = dir.offset();
+        // Lattice coordinate along the road of sample i; even = cell-corner line.
+        let coord = |i: usize| if dx != 0 { pa.x + dx * i as i32 } else { pa.y + dy * i as i32 };
+        let mut pinned = vec![false; n + 1];
+        z[0] = za;
+        z[n] = zb;
+        pinned[0] = true;
+        pinned[n] = true;
+        // Level run next to each end: the junction pad's flat zone, or at least
+        // up to the first cell-corner line, so grade changes never fall mid-cell.
+        let base_flat = (JUNCTION_FLAT / ds).round() as usize;
+        let run = |junction: bool, end_coord: i32| -> usize {
+            let k = if junction { base_flat } else { 0 };
+            // Extend to land on a corner line (even coordinate).
+            if (end_coord + k as i32).rem_euclid(2) == 1 { k + 1 } else { k }
+        };
+        let ka = run(self.node_is_junction(sg.a), coord(0)).min(n);
+        for i in 0..=ka {
+            z[i] = za;
+            pinned[i] = true;
+        }
+        // Coordinates count down from b, but parity is symmetric.
+        let kb = run(self.node_is_junction(sg.b), coord(n)).min(n);
+        for i in n - kb..=n {
+            z[i] = zb;
+            pinned[i] = true;
+        }
         if max_grade.is_finite() {
-            let dz = max_grade * len / n as f32;
+            let dz = max_grade * ds;
             for i in 1..n {
-                z[i] = z[i].clamp(z[i - 1] - dz, z[i - 1] + dz);
+                if !pinned[i] {
+                    z[i] = z[i].clamp(z[i - 1] - dz, z[i - 1] + dz);
+                }
             }
             for i in (1..n).rev() {
-                z[i] = z[i].clamp(z[i + 1] - dz, z[i + 1] + dz);
+                if !pinned[i] {
+                    z[i] = z[i].clamp(z[i + 1] - dz, z[i + 1] + dz);
+                }
+            }
+        }
+        // Kinks only on cell-corner lines (even lattice coordinate along the road):
+        // samples between them lie on the straight line through their neighbours.
+        for i in 1..n {
+            if coord(i).rem_euclid(2) == 1 && !pinned[i] {
+                z[i] = (z[i - 1] + z[i + 1]) * 0.5;
             }
         }
         self.segments.get_mut(&seg).expect("segment").profile = z;
@@ -449,22 +558,39 @@ impl RoadNetwork {
         preset: PresetId,
         elevation: impl Fn(Vec2) -> f32 + Copy,
     ) -> Result<Vec<SegmentId>, NetworkError> {
-        self.add_pieces_graded(pieces, preset, elevation, f32::INFINITY)
+        self.add_pieces_graded(pieces, preset, elevation, |_| f32::INFINITY)
     }
 
-    /// [`Self::add_pieces`], with new segments' elevation profiles limited to `max_grade`.
+    /// [`Self::add_pieces`], applying the slope rules with each preset's grade
+    /// limit (`grade(preset)`). Profiles of existing segments next to new
+    /// junctions are reshaped too.
     pub fn add_pieces_graded(
         &mut self,
         pieces: &[Piece],
         preset: PresetId,
-        elevation: impl Fn(Vec2) -> f32 + Copy,
-        max_grade: f32,
+        ground: impl Fn(Vec2) -> f32 + Copy,
+        grade: impl Fn(PresetId) -> f32 + Copy,
     ) -> Result<Vec<SegmentId>, NetworkError> {
         let mut new_ids = vec![];
         for piece in pieces {
             if piece.a == piece.b {
                 return Err(NetworkError::ZeroLength);
             }
+            // Diagonal and curved pieces are level: at an existing road's
+            // surface if they start or end on one, otherwise at the mean ground.
+            let orthogonal = piece.shape == Shape::Straight && piece.a.dir_to(piece.b).is_some_and(|(d, _)| !d.is_diagonal());
+            let level = if orthogonal {
+                None
+            } else {
+                let mean = {
+                    let line = shape_centerline(piece.a.world(), piece.b.world(), piece.shape);
+                    line.iter().map(|c| ground(c.p)).sum::<f32>() / line.len() as f32
+                };
+                Some(self.surface_at(piece.a).or_else(|| self.surface_at(piece.b)).unwrap_or(mean))
+            };
+            let elevation = move |p: Vec2| level.unwrap_or_else(|| ground(p));
+            let first_new = new_ids.len();
+            let first_new_node = self.next_node;
             match piece.shape {
                 Shape::Straight => {
                     let (d, n) = piece.a.dir_to(piece.b).ok_or(NetworkError::NotAligned)?;
@@ -524,7 +650,7 @@ impl RoadNetwork {
                         });
                         if !exists {
                             let id = self.insert_segment(Segment { a, b, shape: Shape::Straight, preset, level: Level::Ground, profile: vec![] });
-                            self.fit_profile(id, elevation, max_grade);
+                            self.fit_profile(id, elevation);
                             new_ids.push(id);
                         }
                     }
@@ -544,10 +670,42 @@ impl RoadNetwork {
                     let a = self.get_or_add_node(piece.a, elevation);
                     let b = self.get_or_add_node(piece.b, elevation);
                     let id = self.insert_segment(Segment { a, b, shape: piece.shape, preset, level: Level::Ground, profile: vec![] });
-                    self.fit_profile(id, elevation, max_grade);
+                    self.fit_profile(id, elevation);
                     new_ids.push(id);
                 }
             }
+            if let Some(level) = level {
+                // Crossings this piece created take its level (the crossed road is
+                // reshaped around them); pre-existing nodes must already match.
+                for &id in &new_ids[first_new..] {
+                    let sg = &self.segments[&id];
+                    for n in [sg.a, sg.b] {
+                        if n >= first_new_node {
+                            self.nodes.get_mut(&n).expect("node").elevation = level;
+                        }
+                    }
+                }
+                for &id in &new_ids[first_new..] {
+                    let sg = &self.segments[&id];
+                    for n in [sg.a, sg.b] {
+                        if (self.nodes[&n].elevation - level).abs() > LEVEL_TOLERANCE {
+                            return Err(NetworkError::NotLevel);
+                        }
+                    }
+                }
+            }
+        }
+        // Slope rules for the new segments and everything meeting them.
+        let mut reshape: BTreeSet<SegmentId> = BTreeSet::new();
+        for &id in &new_ids {
+            let sg = &self.segments[&id];
+            for n in [sg.a, sg.b] {
+                reshape.extend(self.node_segments(n).iter().copied());
+            }
+        }
+        for id in reshape {
+            let g = grade(self.segments[&id].preset);
+            self.shape_profile(id, g);
         }
         Ok(new_ids)
     }
@@ -695,5 +853,42 @@ mod tests {
         let ids = n.add_pieces(&[Piece { a: HalfPos::new(40, 0), b: HalfPos::new(60, 20), shape: Shape::Straight }], avenue, flat).unwrap();
         let fp = n.segment_footprint(ids[0], &cat);
         assert!((28..=32).contains(&fp.len()), "width-2 diagonal staircase: {} cells", fp.len());
+    }
+
+    #[test]
+    fn slope_rules() {
+        // Ground rising 5 % to the east.
+        let ground = |p: Vec2| 10.0 + p.x * 0.05;
+        let grade = |_: PresetId| 0.12;
+        let mut n = RoadNetwork::new();
+        // East-west road climbs; its knots bend only on cell-corner lines.
+        let ids = n
+            .add_pieces_graded(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], 0, ground, grade)
+            .unwrap();
+        let ew = ids[0];
+        let pr = n.segment(ew).profile.clone();
+        assert!(pr.last().unwrap() - pr[0] > 5.0, "climbs: {pr:?}");
+        // A north-south road crosses it: level across, so the crossing is a level pad.
+        n.add_pieces_graded(&[Piece { a: HalfPos::new(21, 1), b: HalfPos::new(21, 41), shape: Shape::Straight }], 0, ground, grade)
+            .unwrap();
+        let x = n.node_at(HalfPos::new(21, 21)).unwrap();
+        let z0 = n.node(x).elevation;
+        for &sid in n.node_segments(x) {
+            let sg = n.segment(sid);
+            let at_a = sg.a == x;
+            let pr = &sg.profile;
+            let k = (JUNCTION_FLAT / PROFILE_STEP) as usize;
+            for i in 0..=k {
+                let v = if at_a { pr[i] } else { pr[pr.len() - 1 - i] };
+                assert!((v - z0).abs() < 1e-4, "flat next to the junction: {pr:?}");
+            }
+            assert!(n.max_grade(sid, n.centerline(sid).last().unwrap().s) <= 0.12 + 1e-4);
+        }
+        // Diagonal on the slope is level, at the height of the road it starts on.
+        let ids = n
+            .add_pieces_graded(&[Piece { a: HalfPos::new(9, 21), b: HalfPos::new(9 - 6, 21 + 6), shape: Shape::Straight }], 0, ground, grade)
+            .unwrap();
+        let d = n.segment(ids[0]);
+        assert!(d.profile.iter().all(|v| (v - d.profile[0]).abs() < 1e-4), "{:?}", d.profile);
     }
 }

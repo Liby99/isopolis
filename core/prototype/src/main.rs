@@ -76,8 +76,8 @@ fn autoshot(
         }
         480 => shot(&mut commands, "4_diagonal"),
         490 => {
-            // The curved country road leaving town to the east.
-            cam.focus = Vec3::new((80.0 + 40.0) * 16.0, cam.focus.y, -(80.0 + 22.0) * 16.0);
+            // The curved country road leaving town to the south.
+            cam.focus = Vec3::new((80.0 - 12.0) * 16.0, cam.focus.y, -(80.0 - 40.0) * 16.0);
             cam.set_zoom(300.0);
         }
         580 => shot(&mut commands, "5_curve"),

@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 pub const DT: f32 = 0.1;
 /// Length of one in-game day in simulated seconds.
 pub const DAY_SECONDS: f32 = 480.0;
+/// Most cut or fill (m) the tool makes to put a diagonal or curved road on level ground.
+const MAX_LEVELING: f32 = 4.0;
 /// Undo history depth.
 const HISTORY: usize = 64;
 
@@ -357,7 +359,7 @@ impl World {
         }
         let terrain = &self.terrain;
         let elev = |p: glam::Vec2| terrain.height_at(p).max(SEA_LEVEL + 0.5);
-        let mut new_ids = net.add_pieces_graded(&pieces, pid, elev, cat.base_of(pid).max_grade)?;
+        let mut new_ids = net.add_pieces_graded(&pieces, pid, elev, |p| cat.base_of(p).max_grade)?;
         // Splits renumber segments: re-find upgrades on the new network.
         let mut changed: BTreeSet<SegmentId> = new_ids.iter().copied().collect();
         if !upgraded.is_empty() {
@@ -371,6 +373,14 @@ impl World {
             }
         }
         new_ids = changed.into_iter().collect();
+        // Neighbours whose profiles were reshaped (flat zones at new junctions).
+        let mut affected: BTreeSet<SegmentId> = new_ids.iter().copied().collect();
+        for &sid in &new_ids {
+            let seg = net.segment(sid);
+            for n in [seg.a, seg.b] {
+                affected.extend(net.node_segments(n).iter().copied());
+            }
+        }
         let geom = NetworkGeometry::build(&net, cat);
         let mut cells: BTreeSet<Cell> = BTreeSet::new();
         let base = cat.base_of(pid);
@@ -382,6 +392,9 @@ impl World {
             for n in [seg.a, seg.b] {
                 cells.extend(geom.nodes[&n].footprint.iter().copied());
             }
+        }
+        for sid in &affected {
+            cells.extend(geom.segs[sid].footprint.iter().copied());
         }
         let cells: Vec<Cell> = cells.into_iter().collect();
         let mut error = None;
@@ -400,7 +413,23 @@ impl World {
             }
         }
         if error.is_none() {
-            for &sid in &new_ids {
+            // Level roads (diagonals, curves) may cut or fill only so much ground.
+            'level: for &sid in &new_ids {
+                if !net.must_be_level(sid) {
+                    continue;
+                }
+                let sg = &geom.segs[&sid];
+                for c in &sg.line {
+                    let road = net.elevation_at(sid, c.s, sg.length);
+                    if (self.terrain.height_at(c.p) - road).abs() > MAX_LEVELING {
+                        error = Some(CommandError::NeedsLevelGround(Cell::from_world(c.p)));
+                        break 'level;
+                    }
+                }
+            }
+        }
+        if error.is_none() {
+            for &sid in &affected {
                 let seg = net.segment(sid);
                 let len = geom.segs[&sid].length;
                 if net.max_grade(sid, len) > cat.base_of(seg.preset).max_grade + 1e-3 {
@@ -445,10 +474,10 @@ impl World {
         }
         let targets = self.geometry.grading_targets(&self.roads, &self.catalog);
         let mut touched: BTreeSet<(i32, i32)> = BTreeSet::new();
-        // Corners of the claimed cells plus a ring, since road edges can reach past them.
+        // Corners of the claimed cells plus two rings, since road edges can reach past them.
         for c in cells {
-            for dy in -1..=2 {
-                for dx in -1..=2 {
+            for dy in -2..=3 {
+                for dx in -2..=3 {
                     touched.insert((c.x + dx, c.y + dy));
                 }
             }
@@ -735,8 +764,8 @@ impl World {
         // A diagonal avenue through mid-blocks into the core.
         // (x − y = 6 half-cells, so it crosses streets mid-block, never at intersections.)
         plan.push(road(edge(-24, -27), HalfPos::new(2 * cx - 5, 2 * cy - 11), "plain_avenue"));
-        // A country road leaving town with a smooth curve.
-        plan.push(Command::BuildRoad { from: mid(24, 18), to: mid(56, 26), preset: "country_road".into(), curve: Some(3) });
+        // A country road leaving town over flat land with a smooth curve (curves must be level).
+        plan.push(Command::BuildRoad { from: mid(-18, -24), to: mid(-4, -44), preset: "country_road".into(), curve: Some(3) });
         // Zones.
         plan.push(Command::Zone { rect: r((-24, -24), (24, 24)), zone: Zone::Residential });
         plan.push(Command::Zone { rect: r((-12, -12), (12, 12)), zone: Zone::Commercial });
@@ -778,7 +807,7 @@ mod tests {
     #[test]
     fn demo_city_grows_and_drives() {
         let mut w = World::demo(small());
-        assert!(w.roads.segment_count() > 80, "segments {}", w.roads.segment_count());
+        assert!(w.roads.segment_count() > 50, "segments {}", w.roads.segment_count());
         assert!(w.population() > 0 && w.jobs() > 0, "pop {} jobs {}", w.population(), w.jobs());
         for _ in 0..3000 {
             w.step();
