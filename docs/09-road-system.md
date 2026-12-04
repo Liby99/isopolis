@@ -37,7 +37,7 @@ Status: **spec, agreed**. Scope: ground-level roads only. Bridges, elevated road
 Segments connect two lattice nodes. A segment is one of:
 
 - **Straight:** orthogonal or 45° diagonal.
-- **Curve:** a smooth, wide-radius turn between two of the 8 directions (45° or 90° of turning), chosen from **discrete size classes** so endpoints always land on the lattice and footprints are known ahead of time. Geometry = straight lead-in + circular arc + straight lead-out. The leads absorb the lattice rounding, since a circular arc alone can't end on lattice points.
+- **Curve:** a smooth, wide-radius turn between two of the 8 directions (45° or 90° of turning), chosen from **discrete size classes** so endpoints always land on the lattice and footprints are known ahead of time. Geometry = straight lead-in + circular arc + straight lead-out. The leads absorb the lattice rounding, since a circular arc alone can't end on lattice points. Straight runs are only ever in the 8 directions; a curve is an opt-in connector between two of them (the default drag makes a sharp 45° bend).
   - Size classes (initial): radius ≈ 3, 4, 6, 8, 12 cells for width 1; 4, 6, 8, 12 cells for width 2. Each base type defines its minimum class.
   - A curve has no junctions inside it. A junction leg must be straight for at least the junction's trim distance.
 
