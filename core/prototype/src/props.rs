@@ -145,7 +145,14 @@ fn rebuild_props(
                             .with_rotation(Quat::from_rotation_arc(Vec3::X, arm_dir))
                             .with_scale(Vec3::new(reach, 0.12, 0.12)),
                     ));
-                    for (head, h) in [(base - right * reach, 4.6), (base + leg.dir * 0.2, 3.0)] {
+                    let mut heads = vec![(base - right * reach, 4.6), (base + leg.dir * 0.2, 3.0)];
+                    // Far-side head across the junction, on the drivers' right, facing them.
+                    if let Some(o) = jg.legs.iter().find(|o| o.dir.dot(leg.dir) < -0.9) {
+                        let far = jg.center.truncate() + o.dir * (o.trim + 1.2) + right * (o.paved.1 + 0.9);
+                        pole(&mut commands, far, 3.4);
+                        heads.push((far + leg.dir * 0.2, 3.4));
+                    }
+                    for (head, h) in heads {
                         commands.spawn((
                             Prop,
                             Mesh3d(assets.cube.clone()),

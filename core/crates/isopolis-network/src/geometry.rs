@@ -14,7 +14,7 @@ pub const CURB_HEIGHT: f32 = 0.15;
 /// Terrain is graded this far below the road surface.
 const GRADE_DROP: f32 = 0.12;
 /// Space between the junction edge and the stop line when a crosswalk is present.
-const CROSSWALK_ROOM: f32 = 4.0;
+const CROSSWALK_ROOM: f32 = 5.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
@@ -808,14 +808,14 @@ impl NetworkGeometry {
             if !lanes.is_empty() {
                 let lo = lanes.iter().map(|l| l.0).fold(f32::MIN, f32::max);
                 let hi = lanes.iter().map(|l| l.1).fold(f32::MAX, f32::min);
-                let s = s_of(leg.lane_trim - 0.3);
+                let s = s_of(leg.lane_trim - 0.5);
                 let (p, n, z, ..) = at(s);
                 // Unit vector along the road towards the node.
                 let toward = if at_a { n.perp() } else { -n.perp() };
                 let white = m.part(RoadMaterial::MarkingWhite);
                 match leg.control {
                     LegControl::Stop | LegControl::Signal => {
-                        quad_line(white, (p + n * lo).extend(z + 0.03), (p + n * hi).extend(z + 0.03), -n.perp(), 0.45);
+                        quad_line(white, (p + n * lo).extend(z + 0.03), (p + n * hi).extend(z + 0.03), -n.perp(), 0.5);
                     }
                     LegControl::Yield => {
                         // A row of triangles pointing at approaching drivers.
@@ -988,7 +988,7 @@ fn fan_up(part: &mut MeshPart, pts: &[Vec3]) {
 
 fn quad_line(part: &mut MeshPart, a: Vec3, b: Vec3, along: Vec2, width: f32) {
     let h = (along * width * 0.5).extend(0.0);
-    part.fan(&[a - h, b - h, b + h, a + h]);
+    fan_up(part, &[a - h, b - h, b + h, a + h]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
