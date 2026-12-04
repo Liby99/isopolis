@@ -10,7 +10,8 @@ use bevy::light::CascadeShadowConfigBuilder;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use isopolis_sim::geom::{CELL, Cell, hash2};
-use isopolis_sim::network::{LaneKind, Polyline};
+use isopolis_sim::network::RoadMaterial;
+use std::collections::BTreeMap;
 use isopolis_sim::traffic::VehicleKind;
 use isopolis_sim::{Building, Revisions, SEA_LEVEL, World, Zone};
 use std::collections::HashMap;
@@ -51,8 +52,7 @@ impl VehicleInterp {
 struct SceneAssets {
     terrain_mat: Handle<StandardMaterial>,
     overlay_mat: Handle<StandardMaterial>,
-    road_mat: Handle<StandardMaterial>,
-    marking_mat: Handle<StandardMaterial>,
+    road_mats: BTreeMap<RoadMaterial, Handle<StandardMaterial>>,
     cube: Handle<Mesh>,
     building_mats: HashMap<(Zone, u8), Handle<StandardMaterial>>,
     roof_mat: Handle<StandardMaterial>,
@@ -129,8 +129,7 @@ fn setup_scene(
             unlit: true,
             ..default()
         }),
-        road_mat: mats.add(StandardMaterial { base_color: Color::srgb(0.22, 0.22, 0.24), perceptual_roughness: 0.9, ..default() }),
-        marking_mat: mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.85, 0.45), perceptual_roughness: 0.6, ..default() }),
+        road_mats: road_materials(&mut mats),
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         building_mats,
         roof_mat: mats.add(StandardMaterial { base_color: Color::srgb(0.38, 0.38, 0.40), perceptual_roughness: 0.9, ..default() }),
@@ -295,76 +294,54 @@ fn overlay_mesh(world: &World) -> Mesh {
     m.build()
 }
 
-/// Ribbon along a polyline (sim coordinates), `half` = half width, raised by `lift`.
-fn ribbon(m: &mut MeshBuilder, line: &Polyline, half: f32, lift: f32, color: [f32; 4], trim0: f32, trim1: f32) {
-    let len = line.length();
-    if len - trim0 - trim1 < 0.2 {
-        return;
-    }
-    let mut samples: Vec<f32> = line.cum.iter().copied().filter(|&s| s > trim0 && s < len - trim1).collect();
-    samples.insert(0, trim0);
-    samples.push(len - trim1);
-    let mut prev: Option<(Vec3, Vec3)> = None;
-    for s in samples {
-        let (p, d) = line.sample(s);
-        let r = Vec3::new(d.y, -d.x, 0.0).normalize_or_zero() * half;
-        let (l, rr) = (to_bevy(p - r + Vec3::Z * lift), to_bevy(p + r + Vec3::Z * lift));
-        if let Some((pl, pr)) = prev {
-            m.quad([pl, pr, rr, l], color);
-        }
-        prev = Some((l, rr));
-    }
+fn road_materials(mats: &mut Assets<StandardMaterial>) -> BTreeMap<RoadMaterial, Handle<StandardMaterial>> {
+    use RoadMaterial::*;
+    let all = [
+        (Asphalt, (0.20, 0.20, 0.22), 0.92, 0.0),
+        (Dirt, (0.50, 0.40, 0.29), 1.0, 0.0),
+        (Sidewalk, (0.66, 0.65, 0.62), 0.9, 0.0),
+        (Curb, (0.74, 0.73, 0.70), 0.85, 0.0),
+        (Planting, (0.27, 0.42, 0.20), 1.0, 0.0),
+        (Verge, (0.40, 0.50, 0.28), 1.0, 0.0),
+        (Shoulder, (0.36, 0.35, 0.33), 0.95, 0.0),
+        (Median, (0.62, 0.61, 0.58), 0.9, 0.0),
+        (Bricks, (0.58, 0.36, 0.28), 0.9, 0.0),
+        (BikeLane, (0.45, 0.20, 0.17), 0.9, 0.0),
+        (Rail, (0.55, 0.55, 0.58), 0.35, 0.9),
+        (MarkingWhite, (0.92, 0.92, 0.90), 0.6, 0.0),
+        (MarkingYellow, (0.92, 0.75, 0.25), 0.6, 0.0),
+    ];
+    all.into_iter()
+        .map(|(m, (r, g, b), rough, metal)| {
+            (
+                m,
+                mats.add(StandardMaterial {
+                    base_color: Color::srgb(r, g, b),
+                    perceptual_roughness: rough,
+                    metallic: metal,
+                    ..default()
+                }),
+            )
+        })
+        .collect()
 }
 
-fn road_meshes(world: &World) -> (Mesh, Mesh) {
-    let lanes = world.lanes();
-    let mut asphalt = MeshBuilder::new();
-    let mut marks = MeshBuilder::new();
-    let white = [1.0; 4];
-    for seg in &lanes.segments {
-        let (ra, rb) = (lanes.junctions[seg.a as usize].radius, lanes.junctions[seg.b as usize].radius);
-        ribbon(&mut asphalt, &seg.centerline, seg.kind.width() * 0.5, 0.35, white, 0.0, 0.0);
-        // Dashed center line (solid double for avenues).
-        let len = seg.centerline.length();
-        let avenue = seg.kind.lanes_per_direction() > 1;
-        let mut s = ra + 1.0;
-        while s < len - rb - 1.0 {
-            let e = if avenue { len - rb - 1.0 } else { (s + 3.0).min(len - rb - 1.0) };
-            let pts: Vec<Vec3> = [s, e].iter().map(|&t| seg.centerline.sample(t).0).collect();
-            let line = Polyline::new(pts);
-            if avenue {
-                for off in [-0.35f32, 0.35] {
-                    let d = line.sample(0.0).1;
-                    let o = Vec3::new(d.y, -d.x, 0.0) * off;
-                    let shifted = Polyline::new(line.points.iter().map(|p| *p + o).collect());
-                    ribbon(&mut marks, &shifted, 0.12, 0.4, white, 0.0, 0.0);
-                }
-                break;
-            }
-            ribbon(&mut marks, &line, 0.15, 0.4, white, 0.0, 0.0);
-            s += 7.0;
-        }
-    }
-    // Junction pads: octagons.
-    for j in &lanes.junctions {
-        let r = j.kind.width() * 0.5 / (std::f32::consts::PI / 8.0).cos();
-        let c = to_bevy(j.pos + Vec3::Z * 0.37);
-        let ci = asphalt.vertex(c, Vec3::Y, white);
-        for k in 0..8 {
-            let a = (k as f32 + 0.5) * std::f32::consts::TAU / 8.0;
-            asphalt.vertex(c + Vec3::new(a.cos() * r, 0.0, -a.sin() * r), Vec3::Y, white);
-        }
-        for k in 0..8u32 {
-            asphalt.idx.extend_from_slice(&[ci, ci + 1 + k, ci + 1 + (k + 1) % 8]);
-        }
-    }
-    // Connector lanes give the curved inner shape of turns.
-    for l in &lanes.lanes {
-        if let LaneKind::Connector { .. } = l.kind {
-            ribbon(&mut asphalt, &l.path, 1.9, 0.36, white, 0.0, 0.0);
-        }
-    }
-    (asphalt.build(), marks.build())
+/// One Bevy mesh per road material, from the network geometry layer.
+fn road_meshes(world: &World) -> Vec<(RoadMaterial, Mesh)> {
+    let rm = world.road_geometry().mesh(&world.roads, world.catalog());
+    rm.parts
+        .into_iter()
+        .filter(|(_, p)| !p.indices.is_empty())
+        .map(|(mat, p)| {
+            let pos: Vec<[f32; 3]> = p.positions.iter().map(|v| to_bevy(*v).to_array()).collect();
+            let nrm: Vec<[f32; 3]> = p.normals.iter().map(|v| to_bevy(*v).to_array()).collect();
+            let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nrm)
+                .with_inserted_indices(Indices::U32(p.indices));
+            (mat, mesh)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- systems
@@ -395,9 +372,9 @@ fn rebuild_static(
     }
     if old.is_none_or(|o| o.network != rev.network) {
         road_q.iter().for_each(|e| commands.entity(e).despawn());
-        let (asphalt, marks) = road_meshes(world);
-        commands.spawn((RoadMesh, Mesh3d(meshes.add(asphalt)), MeshMaterial3d(assets.road_mat.clone())));
-        commands.spawn((RoadMesh, Mesh3d(meshes.add(marks)), MeshMaterial3d(assets.marking_mat.clone())));
+        for (mat, mesh) in road_meshes(world) {
+            commands.spawn((RoadMesh, Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.road_mats[&mat].clone())));
+        }
     }
     state.rev = Some(rev);
 }

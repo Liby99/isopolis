@@ -24,7 +24,9 @@ cargo test --workspace
 
 | Key | Action |
 |---|---|
-| `1` / `2` | Street / avenue tool (drag) |
+| `1` | Road 1 cell wide (drag); press again to cycle presets (dirt, country, street, one-way, …) |
+| `2` | Road 2 cells wide (drag); press again to cycle presets (boulevards, 6-lane avenue, wide one-ways, …) |
+| `C` / `V` | Toggle smooth curves (otherwise 45° bends) / cycle curve radius |
 | `3` `4` `5` `6` | Zone residential / commercial / office / industrial (drag) |
 | `7` / `8` | De-zone / bulldoze (drag) |
 | `9` / `0` | Raise / lower terrain (hold) |
@@ -40,4 +42,5 @@ cargo test --workspace
 
 - Any road edit clears all vehicles: the lane graph is rebuilt and lane ids change.
 - Buildings are placeholder boxes; lit sprites, lots and parking come in Phase 1–2 (see `docs/08-roadmap.md`).
-- One lane per direction is used for routing on avenues (no lane changes yet); no signals.
+- Vehicles keep their lane (no lane changes yet); no signals or turn rules yet (road milestone 2).
+- Road presets have no props yet (trees, lamps, signs come with road milestone 3).

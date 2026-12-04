@@ -53,20 +53,24 @@ pub fn route(g: &LaneGraph, from: LaneId, to: LaneId) -> Option<Vec<LaneId>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RoadGraph, RoadKind};
-    use isopolis_geom::{Cell, CellRect};
+    use crate::{HalfPos, NetworkGeometry, Piece, RoadCatalog, RoadNetwork, Shape};
+    use glam::Vec2;
+    use isopolis_geom::Cell;
 
     #[test]
     fn routes_around_a_grid() {
-        let b = CellRect::from_corners(Cell::new(0, 0), Cell::new(31, 31));
-        let mut r = RoadGraph::new();
-        for i in [0, 8, 16] {
-            r.add_road(Cell::new(0, i), Cell::new(16, i), RoadKind::Street, b).unwrap();
-            r.add_road(Cell::new(i, 0), Cell::new(i, 16), RoadKind::Street, b).unwrap();
+        let cat = RoadCatalog::builtin();
+        let street = cat.preset_id("street").unwrap();
+        let mut net = RoadNetwork::new();
+        let flat = |_: Vec2| 5.0;
+        for i in [1, 13, 25] {
+            net.add_pieces(&[Piece { a: HalfPos::new(1, i), b: HalfPos::new(25, i), shape: Shape::Straight }], street, flat).unwrap();
+            net.add_pieces(&[Piece { a: HalfPos::new(i, 1), b: HalfPos::new(i, 25), shape: Shape::Straight }], street, flat).unwrap();
         }
-        let g = LaneGraph::build(&r, |_| 0.0);
-        let (from, _) = g.lanes_at(Cell::new(4, 0))[0];
-        let (to, _) = g.lanes_at(Cell::new(12, 16))[0];
+        let geom = NetworkGeometry::build(&net, &cat);
+        let g = LaneGraph::build(&net, &cat, &geom);
+        let (from, _) = g.lanes_at(Cell::new(3, 0))[0];
+        let (to, _) = g.lanes_at(Cell::new(9, 12))[0];
         let path = route(&g, from, to).expect("connected grid");
         assert_eq!(path[0], from);
         assert_eq!(*path.last().unwrap(), to);

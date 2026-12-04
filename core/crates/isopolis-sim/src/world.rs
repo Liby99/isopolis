@@ -1,10 +1,15 @@
 //! The simulated world: persistent state, derived state, ticking, commands.
 
-use crate::command::{Command, CommandError, Outcome, PreviewReport};
+use crate::command::{Command, CommandError, Outcome, PreviewReport, RoadPlan};
 use crate::terrain::{SEA_LEVEL, Terrain};
 use crate::zoning::{Building, Zone};
 use isopolis_geom::{Cell, CellRect, Dir8, Rng, StableHasher};
-use isopolis_network::{LaneGraph, RoadGraph, RoadKind};
+use isopolis_network::{
+    DragInput, HalfPos, LaneGraph, NetworkGeometry, NetworkError, Piece, RoadCatalog, RoadNetwork, SegmentId,
+    plan_drag,
+};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use isopolis_traffic::{Traffic, VehicleKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,8 +18,6 @@ use std::collections::BTreeMap;
 pub const DT: f32 = 0.1;
 /// Length of one in-game day in simulated seconds.
 pub const DAY_SECONDS: f32 = 480.0;
-/// Max steepness (rise / run) for a road edge.
-const MAX_ROAD_GRADE: f32 = 0.22;
 /// Undo history depth.
 const HISTORY: usize = 64;
 
@@ -47,7 +50,7 @@ pub struct Revisions {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snapshot {
     terrain: Terrain,
-    roads: RoadGraph,
+    roads: RoadNetwork,
     zones: Vec<Zone>,
     buildings: BTreeMap<Cell, Building>,
     funds: i64,
@@ -57,7 +60,7 @@ struct Snapshot {
 pub struct World {
     pub config: WorldConfig,
     pub terrain: Terrain,
-    pub roads: RoadGraph,
+    pub roads: RoadNetwork,
     zones: Vec<Zone>,
     pub buildings: BTreeMap<Cell, Building>,
     pub traffic: Traffic,
@@ -68,6 +71,10 @@ pub struct World {
     #[serde(skip)]
     history: Vec<Snapshot>,
     // ---- derived ----
+    #[serde(skip, default = "RoadCatalog::builtin")]
+    catalog: Arc<RoadCatalog>,
+    #[serde(skip)]
+    geometry: NetworkGeometry,
     #[serde(skip)]
     lanes: LaneGraph,
     #[serde(skip)]
@@ -86,7 +93,7 @@ impl World {
         let n = (config.width * config.height) as usize;
         let mut w = Self {
             terrain,
-            roads: RoadGraph::new(),
+            roads: RoadNetwork::new(),
             zones: vec![Zone::None; n],
             buildings: BTreeMap::new(),
             traffic: Traffic::new(),
@@ -95,6 +102,8 @@ impl World {
             rng: Rng::new(config.seed ^ 0x5EED),
             rev: Revisions::default(),
             history: vec![],
+            catalog: RoadCatalog::builtin(),
+            geometry: NetworkGeometry::default(),
             lanes: LaneGraph::default(),
             homes: vec![],
             workplaces: vec![],
@@ -114,6 +123,19 @@ impl World {
 
     pub fn lanes(&self) -> &LaneGraph {
         &self.lanes
+    }
+
+    pub fn catalog(&self) -> &RoadCatalog {
+        &self.catalog
+    }
+
+    /// Derived road geometry (junction shapes, footprints, meshes).
+    pub fn road_geometry(&self) -> &NetworkGeometry {
+        &self.geometry
+    }
+
+    pub fn is_road_cell(&self, c: Cell) -> bool {
+        self.geometry.road_cells.contains(&c)
     }
 
     pub fn zone(&self, c: Cell) -> Zone {
@@ -148,7 +170,7 @@ impl World {
     }
 
     pub fn has_road_access(&self, c: Cell) -> bool {
-        Dir8::ALL.iter().filter(|d| !d.is_diagonal()).any(|&d| self.roads.is_road_cell(c.step(d)))
+        !self.is_road_cell(c) && Dir8::ALL.iter().filter(|d| !d.is_diagonal()).any(|&d| self.is_road_cell(c.step(d)))
     }
 
     /// Stable hash of the full simulation state (determinism checks).
@@ -157,12 +179,7 @@ impl World {
         h.u64(self.tick);
         h.u64(self.funds as u64);
         self.terrain.hash_into(&mut h);
-        for ((c, d), k) in self.roads.edges() {
-            h.u32(c.x as u32);
-            h.u32(c.y as u32);
-            h.u32(d.index() as u32);
-            h.u32(k as u32);
-        }
+        self.roads.hash_into(&mut h);
         for z in &self.zones {
             h.u32(*z as u32);
         }
@@ -183,9 +200,9 @@ impl World {
 
     // ------------------------------------------------------------------ derived state
 
-    fn rebuild_lanes(&mut self) {
-        let terrain = &self.terrain;
-        self.lanes = LaneGraph::build(&self.roads, |p| terrain.height_at(p).max(SEA_LEVEL));
+    fn rebuild_network(&mut self) {
+        self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
+        self.lanes = LaneGraph::build(&self.roads, &self.catalog, &self.geometry);
     }
 
     fn rebuild_census(&mut self) {
@@ -206,7 +223,7 @@ impl World {
 
     /// Rebuild all derived state (after load or undo).
     pub fn rebuild_derived(&mut self) {
-        self.rebuild_lanes();
+        self.rebuild_network();
         self.rebuild_census();
     }
 
@@ -308,37 +325,100 @@ impl World {
 
     fn apply_inner(&mut self, cmd: &Command) -> Result<Outcome, CommandError> {
         match *cmd {
-            Command::BuildRoad { from, to, kind } => self.build_road(from, to, kind),
+            Command::BuildRoad { from, to, ref preset, curve } => self.build_road(from, to, preset, curve),
             Command::Bulldoze { rect } => self.bulldoze(rect),
             Command::Zone { rect, zone } => self.zone_rect(rect, zone),
             Command::Terraform { center, radius, delta } => self.terraform(center, radius, delta),
         }
     }
 
-    fn build_road(&mut self, from: Cell, to: Cell, kind: RoadKind) -> Result<Outcome, CommandError> {
-        let keys = self.roads.plan_road(from, to, self.bounds())?;
-        let mut cost = 0;
-        for &(c, d) in &keys {
-            let n = c.step(d);
-            for cell in [c, n] {
-                if self.terrain.is_underwater(cell) {
-                    return Err(CommandError::Underwater(cell));
+    /// Plan a road drag against the current world without applying it.
+    pub fn plan_road(&self, from: HalfPos, to: HalfPos, preset: &str, curve: Option<u8>) -> RoadPlan {
+        match self.stage_road(from, to, preset, curve) {
+            Ok(st) => RoadPlan { pieces: st.pieces, cells: st.cells, cost: st.cost, error: st.error },
+            Err(e) => RoadPlan { error: Some(e), ..Default::default() },
+        }
+    }
+
+    fn stage_road(&self, from: HalfPos, to: HalfPos, preset: &str, curve: Option<u8>) -> Result<StagedRoad, CommandError> {
+        let cat = &self.catalog;
+        let pid = cat.preset_id(preset).ok_or_else(|| NetworkError::UnknownPreset(preset.to_string()))?;
+        let pieces = plan_drag(&self.roads, cat, &DragInput { start: from.world(), end: to.world(), preset: pid, curve })?;
+        let mut net = self.roads.clone();
+        // In-place upgrades of existing segments along the drag.
+        let mut upgraded: BTreeSet<SegmentId> = BTreeSet::new();
+        let mut cost = 0i64;
+        for piece in &pieces {
+            for sid in net.segments_along(piece) {
+                if net.segment(sid).preset != pid {
+                    upgraded.insert(sid);
                 }
             }
-            let grade = (self.terrain.cell_height(n) - self.terrain.cell_height(c)).abs() / d.step_len();
-            if grade > MAX_ROAD_GRADE {
-                return Err(CommandError::TooSteep(c));
-            }
-            if self.roads.edge(c, d) != Some(kind) {
-                cost += kind.cost_per_step();
+        }
+        let terrain = &self.terrain;
+        let elev = |p: glam::Vec2| terrain.height_at(p).max(SEA_LEVEL + 0.5);
+        let mut new_ids = net.add_pieces_graded(&pieces, pid, elev, cat.base_of(pid).max_grade)?;
+        // Splits renumber segments: re-find upgrades on the new network.
+        let mut changed: BTreeSet<SegmentId> = new_ids.iter().copied().collect();
+        if !upgraded.is_empty() {
+            for piece in &pieces {
+                for sid in net.segments_along(piece) {
+                    if net.segment(sid).preset != pid {
+                        net.set_preset(sid, pid);
+                        changed.insert(sid);
+                    }
+                }
             }
         }
-        if cost == 0 {
-            return Err(CommandError::NoEffect);
+        new_ids = changed.into_iter().collect();
+        let geom = NetworkGeometry::build(&net, cat);
+        let mut cells: BTreeSet<Cell> = BTreeSet::new();
+        let base = cat.base_of(pid);
+        for &sid in &new_ids {
+            let sg = &geom.segs[&sid];
+            cost += (sg.length * base.cost_per_m as f32).round() as i64;
+            cells.extend(sg.footprint.iter().copied());
+            let seg = net.segment(sid);
+            for n in [seg.a, seg.b] {
+                cells.extend(geom.nodes[&n].footprint.iter().copied());
+            }
         }
-        self.charge(cost)?;
-        let path = RoadGraph::octilinear_path(from, to);
-        for &c in &path {
+        let cells: Vec<Cell> = cells.into_iter().collect();
+        let mut error = None;
+        if new_ids.is_empty() {
+            error = Some(CommandError::NoEffect);
+        }
+        if error.is_none() {
+            error = geom.validate(&net, &new_ids).err().map(CommandError::from);
+        }
+        if error.is_none() {
+            let bounds = self.bounds();
+            if let Some(c) = cells.iter().find(|c| !bounds.contains(**c)) {
+                error = Some(CommandError::OutOfBounds(*c));
+            } else if let Some(c) = cells.iter().find(|c| self.terrain.is_underwater(**c)) {
+                error = Some(CommandError::Underwater(*c));
+            }
+        }
+        if error.is_none() {
+            for &sid in &new_ids {
+                let seg = net.segment(sid);
+                let len = geom.segs[&sid].length;
+                if net.max_grade(sid, len) > cat.base_of(seg.preset).max_grade + 1e-3 {
+                    error = Some(CommandError::TooSteep(Cell::from_world(net.node(seg.a).pos.world())));
+                    break;
+                }
+            }
+        }
+        Ok(StagedRoad { pieces, net, geom, new_ids, cells, cost, error })
+    }
+
+    fn build_road(&mut self, from: HalfPos, to: HalfPos, preset: &str, curve: Option<u8>) -> Result<Outcome, CommandError> {
+        let st = self.stage_road(from, to, preset, curve)?;
+        if let Some(e) = st.error {
+            return Err(e);
+        }
+        self.charge(st.cost)?;
+        for &c in &st.cells {
             // Roads replace buildings and zoning.
             if self.buildings.remove(&c).is_some() {
                 self.rev.buildings += 1;
@@ -349,17 +429,82 @@ impl World {
                 self.rev.zones += 1;
             }
         }
-        for k in &keys {
-            self.roads.insert_edge(*k, kind);
-        }
+        self.roads = st.net;
+        self.geometry = st.geom;
+        self.grade_terrain(&st.cells, true);
+        self.rebuild_census();
         self.on_network_changed();
-        Ok(Outcome { cost, cells_changed: path.len() as u32 })
+        Ok(Outcome { cost: st.cost, cells_changed: st.cells.len() as u32 })
+    }
+
+    /// Flatten terrain under roads to their grading targets. With `blend`, also
+    /// ease a two-corner ring around the touched cells toward the road.
+    fn grade_terrain(&mut self, cells: &[Cell], blend: bool) {
+        if cells.is_empty() {
+            return;
+        }
+        let targets = self.geometry.grading_targets(&self.roads, &self.catalog);
+        let mut touched: BTreeSet<(i32, i32)> = BTreeSet::new();
+        // Corners of the claimed cells plus a ring, since road edges can reach past them.
+        for c in cells {
+            for dy in -1..=2 {
+                for dx in -1..=2 {
+                    touched.insert((c.x + dx, c.y + dy));
+                }
+            }
+        }
+        for &k in &touched {
+            if let Some(&z) = targets.get(&k) {
+                self.terrain.set_corner(k.0, k.1, z);
+            }
+        }
+        if blend {
+            // Embankments: within a few cells of the road, limit the ground to a
+            // side slope of 1:1.7 above or below the nearest graded corner, so
+            // cuts and fills never form walls that hide the road.
+            const REACH: i32 = 5;
+            const SIDE_SLOPE: f32 = 0.6;
+            let (w, h) = (self.config.width as i32, self.config.height as i32);
+            let mut near: BTreeMap<(i32, i32), (f32, f32)> = BTreeMap::new(); // corner → (dist m, road z)
+            for &(x, y) in &touched {
+                let Some(&z) = targets.get(&(x, y)) else { continue };
+                for dy in -REACH..=REACH {
+                    for dx in -REACH..=REACH {
+                        let k = (x + dx, y + dy);
+                        if targets.contains_key(&k) || k.0 < 0 || k.1 < 0 || k.0 > w || k.1 > h {
+                            continue;
+                        }
+                        let d = ((dx * dx + dy * dy) as f32).sqrt() * isopolis_geom::CELL;
+                        let e = near.entry(k).or_insert((f32::MAX, z));
+                        if d < e.0 {
+                            *e = (d, z);
+                        }
+                    }
+                }
+            }
+            for ((x, y), (d, z)) in near {
+                let h0 = self.terrain.corner(x, y);
+                let lim = SIDE_SLOPE * d;
+                let h1 = h0.clamp(z - lim, z + lim);
+                if h1 != h0 {
+                    self.terrain.set_corner(x, y, h1);
+                }
+            }
+        }
+        self.rev.terrain += 1;
     }
 
     fn bulldoze(&mut self, rect: CellRect) -> Result<Outcome, CommandError> {
         let rect = self.clip(rect)?;
-        let removed = self.roads.remove_in_rect(rect);
-        let mut changed = removed.len() as u32;
+        let doomed: Vec<SegmentId> = self
+            .geometry
+            .segs
+            .iter()
+            .filter(|(_, sg)| sg.footprint.iter().any(|c| rect.contains(*c)))
+            .map(|(id, _)| *id)
+            .collect();
+        let road_len: f32 = doomed.iter().map(|id| self.geometry.segs[id].length).sum();
+        let mut changed = doomed.len() as u32;
         let mut bld = 0;
         for c in rect.cells() {
             if self.buildings.remove(&c).is_some() {
@@ -375,15 +520,20 @@ impl World {
         if changed == 0 {
             return Err(CommandError::NoEffect);
         }
-        let cost = removed.len() as i64 * 10 + bld as i64 * 50;
+        let cost = (road_len * 0.6) as i64 + bld as i64 * 50;
         self.charge(cost)?;
         self.rev.zones += 1;
         if bld > 0 {
             self.rev.buildings += 1;
             self.rebuild_census();
         }
-        if !removed.is_empty() {
-            self.on_network_changed();
+        if !doomed.is_empty() {
+            for id in doomed {
+                self.roads.remove_segment(id);
+            }
+            self.rebuild_network();
+            self.traffic.clear();
+            self.rev.network += 1;
         }
         Ok(Outcome { cost, cells_changed: changed })
     }
@@ -393,7 +543,7 @@ impl World {
         let mut changed = 0;
         let mut demolished = false;
         for c in rect.cells() {
-            if self.roads.is_road_cell(c) || self.terrain.is_underwater(c) {
+            if self.is_road_cell(c) || self.terrain.is_underwater(c) {
                 continue;
             }
             let i = self.cell_index(c);
@@ -421,15 +571,22 @@ impl World {
             return Err(CommandError::OutOfBounds(center));
         }
         if !(0.5..=24.0).contains(&radius) || delta == 0.0 || delta.abs() > 50.0 {
-            return Err(CommandError::Invalid("radius must be 0.5..24 cells, delta non-zero and at most 50 m"));
+            return Err(CommandError::Invalid("radius must be 0.5..24 cells, delta non-zero and at most 50 m".into()));
         }
         let cost = (radius * radius * delta.abs() * 4.0) as i64;
         self.charge(cost)?;
         self.terrain.brush(center, radius, delta);
         self.rev.terrain += 1;
-        // Same road graph ⇒ identical lane ids, so vehicles can stay.
-        self.rebuild_lanes();
-        self.rev.network += 1;
+        // Roads keep their elevation: re-flatten the ground under them (no blend).
+        let r = radius.ceil() as i32 + 2;
+        let area: Vec<Cell> = self
+            .geometry
+            .road_cells
+            .iter()
+            .filter(|c| (c.x - center.x).abs() <= r && (c.y - center.y).abs() <= r)
+            .copied()
+            .collect();
+        self.grade_terrain(&area, false);
         Ok(Outcome { cost, cells_changed: (radius * radius * std::f32::consts::PI) as u32 })
     }
 
@@ -443,9 +600,10 @@ impl World {
         Ok(CellRect { min, max })
     }
 
+    /// Geometry is already current; rebuild lanes and drop vehicles.
     fn on_network_changed(&mut self) {
         self.traffic.clear();
-        self.rebuild_lanes();
+        self.lanes = LaneGraph::build(&self.roads, &self.catalog, &self.geometry);
         self.rev.network += 1;
     }
 
@@ -558,17 +716,27 @@ impl World {
         let mut w = World::new(config);
         let (cx, cy) = (w.config.width as i32 / 2, w.config.height as i32 / 2);
         let c = |dx: i32, dy: i32| Cell::new(cx + dx, cy + dy);
+        // Width-1 roads run through cell centers (odd half-coordinates),
+        // width-2 roads along cell boundaries (even half-coordinates).
+        let mid = |dx: i32, dy: i32| HalfPos::new(2 * (cx + dx) + 1, 2 * (cy + dy) + 1);
+        let edge = |dx: i32, dy: i32| HalfPos::new(2 * (cx + dx), 2 * (cy + dy));
+        let road = |from, to, preset: &str| Command::BuildRoad { from, to, preset: preset.into(), curve: None };
         let r = |a: (i32, i32), b: (i32, i32)| CellRect::from_corners(c(a.0, a.1), c(b.0, b.1));
         let mut plan = vec![];
-        // Street grid.
-        for k in (-24..=24).step_by(6) {
-            plan.push(Command::BuildRoad { from: c(-24, k), to: c(24, k), kind: RoadKind::Street });
-            plan.push(Command::BuildRoad { from: c(k, -24), to: c(k, 24), kind: RoadKind::Street });
+        // Two boulevards cross in the middle.
+        plan.push(road(edge(-30, 0), edge(30, 0), "boulevard"));
+        plan.push(road(edge(0, -30), edge(0, 30), "garden_boulevard"));
+        // Street grid (blocks of 6 cells), leaving room for the boulevards.
+        for k in [-24i32, -18, -12, -6, 6, 12, 18, 24] {
+            let preset = if k.abs() == 12 { "street_trees" } else { "street" };
+            plan.push(road(mid(-24, k), mid(24, k), preset));
+            plan.push(road(mid(k, -24), mid(k, 24), preset));
         }
-        // Avenues through the middle, and a diagonal avenue into the core.
-        plan.push(Command::BuildRoad { from: c(-30, 0), to: c(30, 0), kind: RoadKind::Avenue });
-        plan.push(Command::BuildRoad { from: c(0, -30), to: c(0, 30), kind: RoadKind::Avenue });
-        plan.push(Command::BuildRoad { from: c(-24, -24), to: c(0, 0), kind: RoadKind::Avenue });
+        // A diagonal avenue through mid-blocks into the core.
+        // (x − y = 6 half-cells, so it crosses streets mid-block, never at intersections.)
+        plan.push(road(edge(-24, -27), HalfPos::new(2 * cx - 5, 2 * cy - 11), "plain_avenue"));
+        // A country road leaving town with a smooth curve.
+        plan.push(Command::BuildRoad { from: mid(24, 18), to: mid(56, 26), preset: "country_road".into(), curve: Some(3) });
         // Zones.
         plan.push(Command::Zone { rect: r((-24, -24), (24, 24)), zone: Zone::Residential });
         plan.push(Command::Zone { rect: r((-12, -12), (12, 12)), zone: Zone::Commercial });
@@ -576,12 +744,27 @@ impl World {
         plan.push(Command::Zone { rect: r((12, -24), (24, -12)), zone: Zone::Industrial });
         // Skip anything the terrain rejects (steep/underwater) — this is a demo.
         for cmd in plan {
-            let _ = w.apply(&cmd);
+            if let Err(e) = w.apply(&cmd)
+                && std::env::var_os("ISOPOLIS_DEBUG_DEMO").is_some() {
+                    eprintln!("demo: {cmd:?} failed: {e}");
+                }
         }
         w.history.clear();
         w.grow_fast(400);
         w
     }
+}
+
+/// A road drag applied to a copy of the network, ready to commit.
+struct StagedRoad {
+    pieces: Vec<Piece>,
+    net: RoadNetwork,
+    geom: NetworkGeometry,
+    #[allow(dead_code)]
+    new_ids: Vec<SegmentId>,
+    cells: Vec<Cell>,
+    cost: i64,
+    error: Option<CommandError>,
 }
 
 #[cfg(test)]
@@ -595,7 +778,7 @@ mod tests {
     #[test]
     fn demo_city_grows_and_drives() {
         let mut w = World::demo(small());
-        assert!(w.roads.edge_count() > 100);
+        assert!(w.roads.segment_count() > 80, "segments {}", w.roads.segment_count());
         assert!(w.population() > 0 && w.jobs() > 0, "pop {} jobs {}", w.population(), w.jobs());
         for _ in 0..3000 {
             w.step();
@@ -622,8 +805,8 @@ mod tests {
         let mut w = World::demo(small());
         let h0 = w.state_hash();
         let bad = [
-            Command::BuildRoad { from: Cell::new(40, 30), to: Cell::new(44, 30), kind: RoadKind::Street },
-            Command::BuildRoad { from: Cell::new(1, 1), to: Cell::new(1, 1), kind: RoadKind::Street },
+            Command::BuildRoad { from: HalfPos::new(81, 55), to: HalfPos::new(89, 55), preset: "street".into(), curve: None },
+            Command::BuildRoad { from: HalfPos::new(3, 3), to: HalfPos::new(3, 3), preset: "street".into(), curve: None },
         ];
         let err = w.apply_plan(&bad).unwrap_err();
         assert_eq!(err.0, 1);
@@ -649,8 +832,51 @@ mod tests {
 
     #[test]
     fn commands_roundtrip_through_ron() {
-        let cmd = Command::BuildRoad { from: Cell::new(1, 2), to: Cell::new(5, 6), kind: RoadKind::Avenue };
+        let cmd = Command::BuildRoad { from: HalfPos::new(1, 2), to: HalfPos::new(5, 6), preset: "boulevard".into(), curve: Some(2) };
         let s = ron::to_string(&cmd).unwrap();
         assert_eq!(ron::from_str::<Command>(&s).unwrap(), cmd);
+    }
+
+    fn flat_world() -> World {
+        let mut w = World::new(small());
+        w.terrain = Terrain::flat(96, 96, 20.0);
+        w.rebuild_derived();
+        w
+    }
+
+    #[test]
+    fn roads_upgrade_in_place_grade_and_bulldoze() {
+        let mut w = flat_world();
+        let road = |from, to, preset: &str, curve| Command::BuildRoad { from, to, preset: preset.into(), curve };
+        let out = w.apply(&road(HalfPos::new(21, 41), HalfPos::new(101, 41), "street", None)).unwrap();
+        assert!(out.cost > 0);
+        assert_eq!(w.roads.segment_count(), 1);
+        // Same drag again: nothing to do.
+        assert_eq!(w.apply(&road(HalfPos::new(21, 41), HalfPos::new(101, 41), "street", None)), Err(CommandError::NoEffect));
+        // Upgrade in place keeps the topology.
+        w.apply(&road(HalfPos::new(21, 41), HalfPos::new(101, 41), "one_way", None)).unwrap();
+        assert_eq!(w.roads.segment_count(), 1);
+        let pid = w.catalog().preset_id("one_way").unwrap();
+        assert!(w.roads.segments().all(|(_, s)| s.preset == pid));
+        // Graded just below the road surface.
+        let z = w.roads.nodes().next().unwrap().1.elevation;
+        assert!((w.terrain.cell_height(Cell::new(30, 20)) - (z - 0.12)).abs() < 0.05);
+        // A crossing street splits it into a junction.
+        w.apply(&road(HalfPos::new(61, 21), HalfPos::new(61, 81), "street", None)).unwrap();
+        assert_eq!(w.roads.segment_count(), 4);
+        assert!(w.lanes().junctions.iter().any(|j| j.connectors.len() >= 4));
+        // A curved boulevard elsewhere.
+        let plan = w.plan_road(HalfPos::new(20, 120), HalfPos::new(120, 170), "boulevard", Some(2));
+        assert!(plan.error.is_none(), "{:?}", plan.error);
+        assert!(plan.pieces.iter().any(|p| matches!(p.shape, isopolis_network::Shape::Curve { .. })));
+        w.apply(&road(HalfPos::new(20, 120), HalfPos::new(120, 170), "boulevard", Some(2))).unwrap();
+        // Overlapping parallel road is rejected without changes.
+        let h = w.state_hash();
+        assert!(w.apply(&road(HalfPos::new(21, 43), HalfPos::new(101, 43), "street", None)).is_err());
+        assert_eq!(w.state_hash(), h);
+        // Bulldoze the crossing street.
+        let n = w.roads.segment_count();
+        w.apply(&Command::Bulldoze { rect: CellRect::from_corners(Cell::new(30, 35), Cell::new(30, 38)) }).unwrap();
+        assert!(w.roads.segment_count() < n);
     }
 }

@@ -11,6 +11,9 @@
 
 ## Phase 1 — Technical spike (de-risk)
 - **First: the ground-level road system** per [09 — Road system](09-road-system.md) (geometry → lanes & rules → zones & props).
+  - Milestone 1 (geometry) — done: half-cell lattice and segment model, road catalog
+    (`core/assets/roads/base_game.ron`), drag planner (straight, 45° bend, smooth curve, no zig-zags),
+    footprints, cross-section meshes, junction shapes, elevation profiles and terrain grading.
 - **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
 - Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
 - Shadow proxies; depth of field.

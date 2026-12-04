@@ -5,25 +5,31 @@ use crate::{Sim, to_bevy, to_sim2};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use isopolis_sim::geom::{CELL, Cell, CellRect};
-use isopolis_sim::network::{RoadGraph, RoadKind};
-use isopolis_sim::{Command, Zone};
+use isopolis_sim::network::network::shape_centerline;
+use isopolis_sim::network::{HalfPos, PresetId, RoadCatalog};
+use isopolis_sim::{Command, RoadPlan, World, Zone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Inspect,
-    Road(RoadKind),
+    /// Road of the given base width (1 or 2); the preset is chosen per width.
+    Road(u8),
     Zone(Zone),
     Bulldoze,
     Raise,
     Lower,
 }
 
+/// Presets of a given base width, in catalog order.
+fn presets_of_width(cat: &RoadCatalog, width: u8) -> Vec<PresetId> {
+    (0..cat.presets.len() as PresetId).filter(|&p| cat.base_of(p).width == width).collect()
+}
+
 impl Tool {
     fn label(self) -> &'static str {
         match self {
             Tool::Inspect => "Inspect",
-            Tool::Road(RoadKind::Street) => "Street",
-            Tool::Road(RoadKind::Avenue) => "Avenue",
+            Tool::Road(_) => "Road",
             Tool::Zone(Zone::Residential) => "Zone: Residential",
             Tool::Zone(Zone::Commercial) => "Zone: Commercial",
             Tool::Zone(Zone::Office) => "Zone: Office",
@@ -41,6 +47,16 @@ struct ToolState {
     tool: Tool,
     drag_start: Option<Cell>,
     hover: Option<Cell>,
+    /// Exact ground point under the cursor (sim meters).
+    hover_world: Option<Vec2>,
+    road_start: Option<HalfPos>,
+    /// Selected preset index per width (1, 2).
+    preset_idx: [usize; 2],
+    /// `Some(size class)` for smooth curves, `None` for 45° bends.
+    curve: Option<u8>,
+    last_curve: u8,
+    /// Cached preview: (from, to, preset, curve) → plan.
+    plan: Option<((HalfPos, HalfPos, PresetId, Option<u8>), RoadPlan)>,
     message: String,
     terraform_cooldown: f32,
 }
@@ -56,6 +72,12 @@ impl Plugin for ToolsPlugin {
             tool: Tool::Inspect,
             drag_start: None,
             hover: None,
+            hover_world: None,
+            road_start: None,
+            preset_idx: [0, 0],
+            curve: None,
+            last_curve: 2,
+            plan: None,
             message: "Welcome to Isopolis. Press H to toggle help.".into(),
             terraform_cooldown: 0.0,
         })
@@ -65,7 +87,8 @@ impl Plugin for ToolsPlugin {
 }
 
 const HELP: &str = "\
-[1] Street  [2] Avenue  [3] Residential  [4] Commercial  [5] Office  [6] Industrial  [7] De-zone
+[1] Road, 1 cell wide (press again to cycle)  [2] Road, 2 cells wide (cycle)  [C] Curves on/off  [V] Curve size
+[3] Residential  [4] Commercial  [5] Office  [6] Industrial  [7] De-zone
 [8] Bulldoze  [9] Raise  [0] Lower  [Esc] Inspect   — drag with left mouse to apply
 [Q/E] Rotate view  [WASD / right-drag] Pan  [Scroll / +-] Zoom
 [Space] Pause  [ [ / ] ] Sim speed  [Cmd/Ctrl+Z] Undo  [H] Help";
@@ -83,8 +106,8 @@ fn spawn_hud(mut commands: Commands) {
 
 fn select_tool(keys: Res<ButtonInput<KeyCode>>, mut ts: ResMut<ToolState>, mut sim: ResMut<Sim>, mut help: Local<bool>) {
     let map = [
-        (KeyCode::Digit1, Tool::Road(RoadKind::Street)),
-        (KeyCode::Digit2, Tool::Road(RoadKind::Avenue)),
+        (KeyCode::Digit1, Tool::Road(1)),
+        (KeyCode::Digit2, Tool::Road(2)),
         (KeyCode::Digit3, Tool::Zone(Zone::Residential)),
         (KeyCode::Digit4, Tool::Zone(Zone::Commercial)),
         (KeyCode::Digit5, Tool::Zone(Zone::Office)),
@@ -97,8 +120,25 @@ fn select_tool(keys: Res<ButtonInput<KeyCode>>, mut ts: ResMut<ToolState>, mut s
     ];
     for (k, t) in map {
         if keys.just_pressed(k) {
+            if let (Tool::Road(w), Tool::Road(cur)) = (t, ts.tool)
+                && w == cur
+            {
+                let n = presets_of_width(sim.world.catalog(), w).len();
+                let i = &mut ts.preset_idx[w as usize - 1];
+                *i = (*i + 1) % n;
+            }
             ts.tool = t;
             ts.drag_start = None;
+            ts.road_start = None;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyC) {
+        ts.curve = if ts.curve.is_some() { None } else { Some(ts.last_curve) };
+    }
+    if keys.just_pressed(KeyCode::KeyV) {
+        ts.last_curve = (ts.last_curve + 1) % 5;
+        if ts.curve.is_some() {
+            ts.curve = Some(ts.last_curve);
         }
     }
     if keys.just_pressed(KeyCode::Space) {
@@ -128,6 +168,7 @@ fn pick(
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
 ) {
     ts.hover = None;
+    ts.hover_world = None;
     let (camera, cam_tf) = *camera;
     let Some(cursor) = window.cursor_position() else { return };
     let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else { return };
@@ -158,6 +199,7 @@ fn pick(
         let c = Cell::from_world(to_sim2(p));
         if sim.world.bounds().contains(c) {
             ts.hover = Some(c);
+            ts.hover_world = Some(to_sim2(p));
         }
     }
 }
@@ -185,7 +227,7 @@ fn use_tool(
                     hover.y,
                     world.terrain.cell_height(hover),
                     world.zone(hover),
-                    world.roads.is_road_cell(hover),
+                    world.is_road_cell(hover),
                     b.map(|b| format!("building L{} cap {}", b.level, b.capacity())).unwrap_or_default()
                 );
             }
@@ -202,6 +244,30 @@ fn use_tool(
                 };
             }
         }
+        Tool::Road(width) => {
+            let hw = ts.hover_world.unwrap_or(hover.center());
+            if mouse.just_pressed(MouseButton::Left) {
+                ts.road_start = Some(HalfPos::round(hw));
+            }
+            let Some(start) = ts.road_start else { return };
+            let preset = selected_preset(world, &ts, width);
+            let key = (start, HalfPos::round(hw), preset, ts.curve);
+            if ts.plan.as_ref().is_none_or(|(k, _)| *k != key) {
+                let id = &world.catalog().preset(preset).id;
+                let plan = world.plan_road(key.0, key.1, id, key.3);
+                ts.plan = Some((key, plan));
+            }
+            if mouse.just_released(MouseButton::Left) {
+                ts.road_start = None;
+                ts.plan = None;
+                let id = world.catalog().preset(preset).id.clone();
+                let name = world.catalog().preset(preset).name.clone();
+                ts.message = match world.apply(&Command::BuildRoad { from: key.0, to: key.1, preset: id, curve: key.3 }) {
+                    Ok(o) => format!("{name}: {} cells, -${}", o.cells_changed, o.cost),
+                    Err(e) => format!("Cannot build {name}: {e}"),
+                };
+            }
+        }
         tool => {
             if mouse.just_pressed(MouseButton::Left) {
                 ts.drag_start = Some(hover);
@@ -209,7 +275,6 @@ fn use_tool(
             if mouse.just_released(MouseButton::Left)
                 && let Some(start) = ts.drag_start.take() {
                     let cmd = match tool {
-                        Tool::Road(kind) => Command::BuildRoad { from: start, to: hover, kind },
                         Tool::Zone(zone) => Command::Zone { rect: CellRect::from_corners(start, hover), zone },
                         _ => Command::Bulldoze { rect: CellRect::from_corners(start, hover) },
                     };
@@ -220,6 +285,11 @@ fn use_tool(
                 }
         }
     }
+}
+
+fn selected_preset(world: &World, ts: &ToolState, width: u8) -> PresetId {
+    let list = presets_of_width(world.catalog(), width);
+    list[ts.preset_idx[width as usize - 1] % list.len()]
 }
 
 fn cell_outline(gizmos: &mut Gizmos, sim: &Sim, rect: CellRect, color: Color) {
@@ -244,13 +314,30 @@ fn draw_preview(mut gizmos: Gizmos, ts: Res<ToolState>, sim: Res<Sim>) {
         to_bevy(Vec3::new(p.x, p.y, t.height_at(p).max(0.0) + 1.5))
     };
     match (ts.tool, ts.drag_start) {
-        (Tool::Road(_), Some(start)) => {
-            let ok = sim.world.roads.plan_road(start, hover, sim.world.bounds()).is_ok();
+        (Tool::Road(_), _) if ts.road_start.is_some() => {
+            let Some((_, plan)) = &ts.plan else { return };
+            let ok = plan.error.is_none();
             let color = if ok { Color::srgb(0.3, 0.9, 1.0) } else { Color::srgb(1.0, 0.3, 0.2) };
-            let path = RoadGraph::octilinear_path(start, hover);
-            for w in path.windows(2) {
-                gizmos.line(center(w[0]), center(w[1]), color);
+            let lift = |p: Vec2| to_bevy(Vec3::new(p.x, p.y, t.height_at(p).max(0.0) + 1.5));
+            for piece in &plan.pieces {
+                let line = shape_centerline(piece.a.world(), piece.b.world(), piece.shape);
+                for w in line.windows(2) {
+                    gizmos.line(lift(w[0].p), lift(w[1].p), color);
+                }
             }
+            let cell_color = color.with_alpha(0.45);
+            for c in &plan.cells {
+                cell_outline(&mut gizmos, &sim, CellRect::from_corners(*c, *c), cell_color);
+            }
+        }
+        (Tool::Road(_), _) => {
+            // Snap marker at the lattice point under the cursor.
+            if let Some(hw) = ts.hover_world {
+                let p = HalfPos::round(hw).world();
+                let c = to_bevy(Vec3::new(p.x, p.y, t.height_at(p).max(0.0) + 1.5));
+                gizmos.circle(Isometry3d::new(c, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 3.0, Color::srgb(0.3, 0.9, 1.0));
+            }
+            let _ = center(hover);
         }
         (Tool::Zone(z), Some(start)) => {
             let color = match z {
@@ -289,7 +376,7 @@ fn update_hud(
     hud.0 = format!(
         "ISOPOLIS prototype   {:02}:{:02}   speed {}   view {}   fps {:.0}\n\
          Funds ${}   Population {}   Jobs {}   Demand R {:+.0} / Jobs {:+.0}\n\
-         Vehicles {}   trips done {}   stuck {}   roads {} edges   buildings {}\n\
+         Vehicles {}   trips done {}   stuck {}   roads {} segments   buildings {}\n\
          Tool: {}\n{}",
         tod as u32,
         ((tod.fract()) * 60.0) as u32,
@@ -304,9 +391,30 @@ fn update_hud(
         w.traffic.len(),
         w.traffic.stats.arrived,
         w.traffic.stats.removed_stuck,
-        w.roads.edge_count(),
+        w.roads.segment_count(),
         w.buildings.len(),
-        ts.tool.label(),
+        tool_label(w, &ts),
         ts.message,
     );
+}
+
+fn tool_label(w: &World, ts: &ToolState) -> String {
+    match ts.tool {
+        Tool::Road(width) => {
+            let p = w.catalog().preset(selected_preset(w, ts, width));
+            let curve = match ts.curve {
+                Some(c) => format!("curves, radius {} cells", isopolis_sim::network::catalog::CURVE_RADII_CELLS[c as usize]),
+                None => "45° bends".into(),
+            };
+            let plan = match &ts.plan {
+                Some((_, pl)) if ts.road_start.is_some() => match &pl.error {
+                    None => format!("   cost ${}", pl.cost),
+                    Some(e) => format!("   {e}"),
+                },
+                _ => String::new(),
+            };
+            format!("{} (width {width}, {curve}){plan}", p.name)
+        }
+        t => t.label().into(),
+    }
 }

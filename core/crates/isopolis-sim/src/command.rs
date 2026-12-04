@@ -2,14 +2,17 @@
 
 use crate::zoning::Zone;
 use isopolis_geom::{Cell, CellRect};
-use isopolis_network::{NetworkError, RoadKind};
+use isopolis_network::{HalfPos, NetworkError, Piece};
 use serde::{Deserialize, Serialize};
 
 /// A typed, validated, serializable player/AI action.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
-    /// Build an octilinear road from `from` to `to`.
-    BuildRoad { from: Cell, to: Cell, kind: RoadKind },
+    /// Build (or upgrade in place) a road by dragging from `from` to `to` on the
+    /// half-cell lattice. `preset` names a road preset from the catalog
+    /// (e.g. `"street"`, `"boulevard"`). With `curve: Some(size)` the two runs
+    /// are joined by a smooth curve (size class 0–4) instead of a 45° bend.
+    BuildRoad { from: HalfPos, to: HalfPos, preset: String, curve: Option<u8> },
     /// Remove roads, buildings and zoning in a rectangle.
     Bulldoze { rect: CellRect },
     /// Zone a rectangle (road cells are skipped). `Zone::None` de-zones.
@@ -18,7 +21,7 @@ pub enum Command {
     Terraform { center: Cell, radius: f32, delta: f32 },
 }
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 pub enum CommandError {
     #[error(transparent)]
     Network(#[from] NetworkError),
@@ -33,7 +36,7 @@ pub enum CommandError {
     #[error("nothing to do")]
     NoEffect,
     #[error("invalid parameter: {0}")]
-    Invalid(&'static str),
+    Invalid(String),
 }
 
 /// What a successfully applied command did.
@@ -56,4 +59,15 @@ pub struct PreviewReport {
     pub vehicles_after: u32,
     pub trips_completed: u64,
     pub trips_stuck: u64,
+}
+
+/// Result of planning a road drag without applying it (tool previews, AI dry-runs).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RoadPlan {
+    pub pieces: Vec<Piece>,
+    /// Cells the new or upgraded road would claim.
+    pub cells: Vec<Cell>,
+    pub cost: i64,
+    /// Why the road can't be built, if it can't.
+    pub error: Option<CommandError>,
 }

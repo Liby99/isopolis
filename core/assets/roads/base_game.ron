@@ -1,0 +1,119 @@
+// Base-game road catalog (see docs/09-road-system.md).
+//
+// A base fixes geometry: footprint width (cells), lanes, and the slots of its
+// straight and diagonal cross-sections (same structure, different widths).
+// Slots run left → right looking along the segment. A preset fills each
+// Zone slot with strips (edge zones: inner → outer; medians: left → right).
+// Strips with `width: None` share the remaining space; `optional` strips are
+// dropped when a zone is too narrow (typically on diagonals).
+(
+    bases: [
+        (
+            id: "dirt_road", name: "Dirt road", width: 1, surface: Dirt,
+            speed_kmh: 30.0, max_grade: 0.25, curb_radius: 4.0, min_curve: 0,
+            cost_per_m: 4, center_line: None,
+            straight: [Zone(role: Edge, width: 2.5), Lane(dir: Backward, width: 3.0), Lane(dir: Forward, width: 3.0), Zone(role: Edge, width: 2.5)],
+            diagonal: [Zone(role: Edge, width: 1.6), Lane(dir: Backward, width: 3.0), Lane(dir: Forward, width: 3.0), Zone(role: Edge, width: 1.6)],
+        ),
+        (
+            id: "country_road", name: "Country road", width: 1, surface: Asphalt,
+            speed_kmh: 60.0, max_grade: 0.20, curb_radius: 6.0, min_curve: 0,
+            cost_per_m: 8, center_line: Dashed,
+            straight: [Zone(role: Edge, width: 3.0), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 3.0)],
+            diagonal: [Zone(role: Edge, width: 1.9), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 1.9)],
+        ),
+        (
+            id: "street", name: "Street", width: 1, surface: Asphalt,
+            speed_kmh: 50.0, max_grade: 0.18, curb_radius: 5.0, min_curve: 0,
+            cost_per_m: 10, center_line: Dashed,
+            straight: [Zone(role: Edge, width: 4.0), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 4.0)],
+            diagonal: [Zone(role: Edge, width: 2.1), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 2.1)],
+        ),
+        (
+            id: "one_way", name: "One-way street", width: 1, surface: Asphalt,
+            speed_kmh: 50.0, max_grade: 0.18, curb_radius: 5.0, min_curve: 0,
+            cost_per_m: 10, center_line: None,
+            straight: [Zone(role: Edge, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 3.5)],
+            diagonal: [Zone(role: Edge, width: 2.0), Lane(dir: Forward, width: 3.4), Lane(dir: Forward, width: 3.4), Zone(role: Edge, width: 2.0)],
+        ),
+        (
+            id: "avenue_narrow", name: "Narrow avenue", width: 1, surface: Asphalt,
+            speed_kmh: 50.0, max_grade: 0.15, curb_radius: 5.0, min_curve: 1,
+            cost_per_m: 16, center_line: DoubleSolid,
+            straight: [Zone(role: Edge, width: 1.0), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 1.0)],
+            diagonal: [Zone(role: Edge, width: 0.25), Lane(dir: Backward, width: 2.7), Lane(dir: Backward, width: 2.7), Lane(dir: Forward, width: 2.7), Lane(dir: Forward, width: 2.7), Zone(role: Edge, width: 0.25)],
+        ),
+        (
+            id: "avenue", name: "Avenue", width: 2, surface: Asphalt,
+            speed_kmh: 60.0, max_grade: 0.12, curb_radius: 8.0, min_curve: 1,
+            cost_per_m: 30, center_line: None,
+            straight: [Zone(role: Edge, width: 6.0), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Zone(role: Median, width: 5.0), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 6.0)],
+            diagonal: [Zone(role: Edge, width: 4.0), Lane(dir: Backward, width: 3.0), Lane(dir: Backward, width: 3.0), Zone(role: Median, width: 2.6), Lane(dir: Forward, width: 3.0), Lane(dir: Forward, width: 3.0), Zone(role: Edge, width: 4.0)],
+        ),
+        (
+            id: "avenue_6", name: "Six-lane avenue", width: 2, surface: Asphalt,
+            speed_kmh: 60.0, max_grade: 0.12, curb_radius: 8.0, min_curve: 1,
+            cost_per_m: 32, center_line: DoubleSolid,
+            straight: [Zone(role: Edge, width: 5.0), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 5.0)],
+            diagonal: [Zone(role: Edge, width: 0.8), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Lane(dir: Backward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 0.8)],
+        ),
+        (
+            id: "one_way_wide_4", name: "Wide one-way (4 lanes)", width: 2, surface: Asphalt,
+            speed_kmh: 50.0, max_grade: 0.12, curb_radius: 7.0, min_curve: 1,
+            cost_per_m: 26, center_line: None,
+            straight: [Zone(role: Edge, width: 8.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 8.5)],
+            diagonal: [Zone(role: Edge, width: 4.3), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 4.3)],
+        ),
+        (
+            id: "one_way_wide_6", name: "Wide one-way (6 lanes)", width: 2, surface: Asphalt,
+            speed_kmh: 50.0, max_grade: 0.12, curb_radius: 7.0, min_curve: 1,
+            cost_per_m: 30, center_line: None,
+            straight: [Zone(role: Edge, width: 4.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 4.5)],
+            diagonal: [Zone(role: Edge, width: 0.8), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Lane(dir: Forward, width: 3.5), Zone(role: Edge, width: 0.8)],
+        ),
+    ],
+    presets: [
+        (id: "dirt_road", name: "Dirt road", base: "dirt_road",
+         zones: [[(kind: Verge)], [(kind: Verge)]]),
+        (id: "country_road", name: "Country road", base: "country_road",
+         zones: [[(kind: Shoulder, width: Some(1.0)), (kind: Verge)], [(kind: Shoulder, width: Some(1.0)), (kind: Verge)]]),
+        (id: "street", name: "Street", base: "street",
+         zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+        (id: "street_trees", name: "Tree-lined street", base: "street",
+         zones: [[(kind: Trees, width: Some(1.2), optional: true), (kind: Sidewalk, min_width: 1.5)], [(kind: Trees, width: Some(1.2), optional: true), (kind: Sidewalk, min_width: 1.5)]]),
+        (id: "one_way", name: "One-way street", base: "one_way",
+         zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+        (id: "avenue_narrow", name: "Narrow avenue", base: "avenue_narrow",
+         zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+        (id: "boulevard", name: "Boulevard (raised median, lamps)", base: "avenue",
+         zones: [
+            [(kind: Planting, width: Some(1.5), optional: true), (kind: Sidewalk, min_width: 2.0)],
+            [(kind: RaisedMedian)],
+            [(kind: Planting, width: Some(1.5), optional: true), (kind: Sidewalk, min_width: 2.0)],
+         ]),
+        (id: "garden_boulevard", name: "Garden boulevard (trees)", base: "avenue",
+         zones: [[(kind: Sidewalk)], [(kind: GardenMedian)], [(kind: Sidewalk)]]),
+        (id: "bike_avenue", name: "Avenue with bike lanes", base: "avenue",
+         zones: [
+            [(kind: BikeLane, width: Some(1.8)), (kind: Sidewalk, min_width: 2.0)],
+            [(kind: RaisedMedian)],
+            [(kind: BikeLane, width: Some(1.8)), (kind: Sidewalk, min_width: 2.0)],
+         ]),
+        (id: "parking_avenue", name: "Avenue with parking", base: "avenue",
+         zones: [
+            [(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 2.0)],
+            [(kind: RaisedMedian)],
+            [(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 2.0)],
+         ]),
+        (id: "trolley_avenue", name: "Trolley avenue", base: "avenue",
+         zones: [[(kind: Sidewalk)], [(kind: TramTracks)], [(kind: Sidewalk)]]),
+        (id: "plain_avenue", name: "Avenue", base: "avenue",
+         zones: [[(kind: Sidewalk)], [(kind: Bricks)], [(kind: Sidewalk)]]),
+        (id: "avenue_6", name: "Six-lane avenue", base: "avenue_6",
+         zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+        (id: "one_way_wide_4", name: "Wide one-way (4 lanes)", base: "one_way_wide_4",
+         zones: [[(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 1.5)], [(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 1.5)]]),
+        (id: "one_way_wide_6", name: "Wide one-way (6 lanes)", base: "one_way_wide_6",
+         zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+    ],
+)

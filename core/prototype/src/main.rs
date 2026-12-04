@@ -1,3 +1,4 @@
+#![allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy systems and queries.
 //! Isopolis prototype: a Bevy app driving the headless `isopolis-sim` world.
 //!
 //! Controls are listed in the on-screen help and in `core/README.md`.
@@ -67,7 +68,20 @@ fn autoshot(
         280 => shot(&mut commands, "2_closeup"),
         290 => cam.angle += 1,
         380 => shot(&mut commands, "3_rotated"),
-        420 => {
+        390 => {
+            // Diagonal avenue crossing streets mid-block, south-west of the center.
+            let c = Vec3::new(80.0 * 16.0 - 12.0 * 16.0, 0.0, -(80.0 * 16.0 - 15.0 * 16.0));
+            cam.focus = Vec3::new(c.x, cam.focus.y, c.z);
+            cam.set_zoom(220.0);
+        }
+        480 => shot(&mut commands, "4_diagonal"),
+        490 => {
+            // The curved country road leaving town to the east.
+            cam.focus = Vec3::new((80.0 + 40.0) * 16.0, cam.focus.y, -(80.0 + 22.0) * 16.0);
+            cam.set_zoom(300.0);
+        }
+        580 => shot(&mut commands, "5_curve"),
+        620 => {
             exit.write(AppExit::Success);
         }
         _ => {}

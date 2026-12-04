@@ -10,3 +10,4 @@ isopolis-geom = { workspace = true }
 glam = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+ron = { workspace = true }

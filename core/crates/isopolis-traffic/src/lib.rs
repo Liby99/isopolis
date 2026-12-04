@@ -331,25 +331,31 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isopolis_geom::{Cell, CellRect};
-    use isopolis_network::{RoadGraph, RoadKind};
+    use glam::Vec2;
+    use isopolis_geom::Cell;
+    use isopolis_network::{HalfPos, NetworkGeometry, Piece, RoadCatalog, RoadNetwork, Shape};
 
+    /// Street grid with blocks of 6 cells (lines through cell centers 0, 6, 12, 18).
     fn grid() -> LaneGraph {
-        let b = CellRect::from_corners(Cell::new(0, 0), Cell::new(63, 63));
-        let mut r = RoadGraph::new();
+        let cat = RoadCatalog::builtin();
+        let street = cat.preset_id("street").unwrap();
+        let mut net = RoadNetwork::new();
         for i in [0, 6, 12, 18] {
-            r.add_road(Cell::new(0, i), Cell::new(18, i), RoadKind::Street, b).unwrap();
-            r.add_road(Cell::new(i, 0), Cell::new(i, 18), RoadKind::Street, b).unwrap();
+            let c = 2 * i + 1;
+            let h = |a: (i32, i32), b: (i32, i32)| Piece { a: HalfPos::new(a.0, a.1), b: HalfPos::new(b.0, b.1), shape: Shape::Straight };
+            net.add_pieces(&[h((1, c), (37, c))], street, |_: Vec2| 0.0).unwrap();
+            net.add_pieces(&[h((c, 1), (c, 37))], street, |_: Vec2| 0.0).unwrap();
         }
-        LaneGraph::build(&r, |_| 0.0)
+        let geom = NetworkGeometry::build(&net, &cat);
+        LaneGraph::build(&net, &cat, &geom)
     }
 
     #[test]
     fn single_vehicle_arrives() {
         let g = grid();
         let mut t = Traffic::new();
-        let (from, s) = g.lanes_at(Cell::new(2, 0))[0];
-        let (to, _) = g.lanes_at(Cell::new(16, 18))[0];
+        let (from, s) = g.lanes_at(Cell::new(3, 0))[0];
+        let (to, _) = g.lanes_at(Cell::new(15, 18))[0];
         t.try_spawn(&g, from, s, to, VehicleKind::Car, 0, 1.0).expect("spawn");
         for _ in 0..3000 {
             t.step(&g, 0.1);
@@ -382,7 +388,7 @@ mod tests {
             }
         }
         eprintln!("stats: {:?}, active {}", t.stats, t.len());
-        assert!(t.stats.arrived > 500, "traffic should flow: {:?}", t.stats);
+        assert!(t.stats.arrived > 400 && t.stats.arrived * 10 > t.stats.spawned * 7, "traffic should flow: {:?}", t.stats);
         assert!(t.stats.removed_stuck * 20 < t.stats.arrived, "little gridlock: {:?}", t.stats);
     }
 }

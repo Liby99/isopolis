@@ -9,7 +9,7 @@ pub mod terrain;
 pub mod world;
 pub mod zoning;
 
-pub use command::{Command, CommandError, Outcome, PreviewReport};
+pub use command::{Command, CommandError, Outcome, PreviewReport, RoadPlan};
 pub use isopolis_geom as geom;
 pub use isopolis_network as network;
 pub use isopolis_traffic as traffic;
