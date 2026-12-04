@@ -66,6 +66,8 @@ pub struct JunctionGeom {
     /// Corner fills: (material, inner curve, outer curve) sampled with equal counts.
     pub corners: Vec<(StripKind, Vec<Vec3>, Vec<Vec3>)>,
     pub footprint: Vec<Cell>,
+    /// Paved radius of the turning bulb at a two-way dead end (centered on the node).
+    pub bulb: Option<f32>,
     /// Junction control resolved from defaults and configuration.
     pub control: ResolvedControl,
 }
@@ -343,6 +345,16 @@ impl NetworkGeometry {
                 leg.lane_trim = leg.trim + if leg.crosswalk { CROSSWALK_ROOM } else { 0.5 };
             }
         }
+        // Two-way dead ends get a round turning bulb; one-way roads just stop.
+        let mut bulb = None;
+        if kind == NodeKind::DeadEnd && legs[0].lanes_in > 0 && legs[0].lanes_out > 0 {
+            let leg = &mut legs[0];
+            let hw = leg.paved.0.max(leg.paved.1);
+            let r = (hw + 3.0).max(8.0);
+            leg.trim = (r * r - hw * hw).sqrt();
+            leg.lane_trim = leg.trim;
+            bulb = Some(r);
+        }
         let mut control = ResolvedControl::default();
         if kind != NodeKind::Pass {
             let cfg = net.rules.junction(nid);
@@ -397,6 +409,7 @@ impl NetworkGeometry {
             paved: vec![],
             corners: vec![],
             footprint: vec![],
+            bulb,
             control,
         }
     }
@@ -430,8 +443,28 @@ impl NetworkGeometry {
             paved.push(pts[i].1);
             paved.push(li);
             if n == 1 {
-                // Dead end: the road simply stops, cut square at the node.
-                paved.push(li);
+                let Some(r) = jg.bulb else {
+                    // One-way dead end: the road simply stops, cut square at the node.
+                    paved.push(li);
+                    continue;
+                };
+                // Turning bulb: arc around the far side from the left curb to the right one.
+                let c = jg.center.truncate();
+                let leg = &jg.legs[0];
+                let (a0, a1) = ((li.truncate() - c).to_angle(), (pts[0].1.truncate() - c).to_angle());
+                let sweep = (a1 - a0).rem_euclid(std::f32::consts::TAU);
+                let k = 32;
+                let ring = |rad: f32| -> Vec<Vec3> {
+                    (0..=k).map(|t| (c + Vec2::from_angle(a0 + sweep * t as f32 / k as f32) * rad).extend(li.z)).collect()
+                };
+                let inner = ring(r);
+                paved.extend_from_slice(&inner[1..k]);
+                let band = (leg.outer.0 - leg.paved.0).max(leg.outer.1 - leg.paved.1);
+                if let Some(fill) = leg.side_fill.0.or(leg.side_fill.1)
+                    && band > 0.1
+                {
+                    corners.push((fill, inner, ring(r + band)));
+                }
                 continue;
             }
             let theta = ccw_angle(jg.legs[i].angle, jg.legs[j].angle);

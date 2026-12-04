@@ -92,6 +92,7 @@ Slot = Lane { dir: Forward | Backward, width, kind: General }
   - Each leg is trimmed back to just beyond the rounded corner. That trim distance places the stop line and crosswalk.
   - The paved area is a polygon; sidewalk corners are polygons.
   - Leftover staircase triangles at diagonal legs are filled.
+- **Dead ends:** a two-way road ends in a round turning bulb centered on the end node (paved radius = half the carriageway + 3 m, at least 8 m, ringed by the road's edge strip); cars U-turn around it and the bulb may reach into the neighbouring cells. A one-way road simply stops with a flat end and no U-turn.
 - **Junction footprint:** the cells covered by the paved and sidewalk polygons.
 - **Validity rules:** minimum leg length (a straight section at least as long as the trim, plus room for a stop line), at most 8 legs, no two legs in the same direction.
 - **Geometry vs configuration:** geometry always computes crosswalk and stop-line positions. Configuration decides whether they exist and which control (none / yield / stop / signals) applies.
