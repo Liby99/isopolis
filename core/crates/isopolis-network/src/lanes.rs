@@ -417,19 +417,20 @@ impl LaneGraph {
                 let k = k.unwrap_or(p0.distance(p3) * 0.4);
                 (0..=10).map(|t| cubic(p0, p0 + d0 * k, p3 - d3 * k, p3, t as f32 / 10.0)).collect()
             }
-            ConnShape::Around(c, away) => {
-                // Arc around `c` through the far side (opposite `away`), radius blended end to end.
+            ConnShape::Around(c, away, depth) => {
+                // Half-ellipse from one side to the other, reaching `depth`
+                // past `c` (against `away`).
+                let side = away.perp();
                 let (v0, v3) = ((p0 - c).truncate(), (p3 - c).truncate());
-                let (a0, a3) = (v0.to_angle(), v3.to_angle());
-                let mut sweep = (a3 - a0).rem_euclid(std::f32::consts::TAU);
-                if Vec2::from_angle(a0 + sweep * 0.5).dot(away) > 0.0 {
-                    sweep -= std::f32::consts::TAU;
-                }
-                let (r0, r3) = (v0.length(), v3.length());
+                let (u0, u3) = (v0.dot(side), v3.dot(side));
+                let (s0, s3) = (v0.dot(away), v3.dot(away));
+                let (mid, half) = ((u0 + u3) * 0.5, (u0 - u3) * 0.5);
                 (0..=16)
                     .map(|t| {
                         let f = t as f32 / 16.0;
-                        (c.truncate() + Vec2::from_angle(a0 + sweep * f) * (r0 + (r3 - r0) * f)).extend(p0.z + (p3.z - p0.z) * f)
+                        let a = std::f32::consts::PI * f;
+                        let along = s0 + (s3 - s0) * f - depth * a.sin();
+                        (c.truncate() + side * (mid + half * a.cos()) + away * along).extend(p0.z + (p3.z - p0.z) * f)
                     })
                     .collect()
             }
@@ -523,7 +524,9 @@ impl LaneGraph {
                     };
                     for (a, b, turn) in pairs {
                         let shape = match jg.bulb {
-                            Some(_) if jg.kind == NodeKind::DeadEnd => ConnShape::Around(jg.center, leg.dir),
+                            Some(r) if jg.kind == NodeKind::DeadEnd => {
+                                ConnShape::Around(jg.center + (leg.dir * r).extend(0.0), leg.dir, r - 1.0)
+                            }
                             _ => ConnShape::Curve(if turn == UTURN { Some(7.0) } else { None }),
                         };
                         let id = self.connect(ji, ins[a], outs[b], turn, shape);
@@ -595,8 +598,14 @@ impl LaneGraph {
             if let (Some(l), Some(r)) = (side(i, true), side(j, false))
                 && (n > 1 || jg.kind == NodeKind::DeadEnd)
             {
-                let shape =
-                    if jg.bulb.is_some() { ConnShape::Around(jg.center, jg.legs[i].dir) } else { ConnShape::Curve(Some(1.0)) };
+                let shape = match jg.bulb {
+                    // Sidewalks end at the cap start and wrap round its far edge.
+                    Some(r) => {
+                        let band = (jg.legs[i].outer.0 - jg.legs[i].paved.0).max(0.0);
+                        ConnShape::Around(jg.center + (jg.legs[i].dir * r).extend(0.0), jg.legs[i].dir, r + band * 0.5)
+                    }
+                    None => ConnShape::Curve(Some(1.0)),
+                };
                 junction.other.push(self.connect(ji, l.0, r.1, 0, shape));
                 junction.other.push(self.connect(ji, r.0, l.1, 0, shape));
             }
@@ -665,8 +674,8 @@ enum ConnShape {
     Curve(Option<f32>),
     /// Crosswalk: offset along the leg from the sidewalk ends.
     Crossing(Vec3),
-    /// Around a turning bulb centered at the point, away from the leg direction.
-    Around(Vec3, Vec2),
+    /// Around a dead-end cap: half-ellipse reaching this far past the lane ends.
+    Around(Vec3, Vec2, f32),
 }
 
 #[cfg(test)]

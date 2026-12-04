@@ -78,7 +78,7 @@ fn autoshot(mut commands: Commands, mut frame: Local<u32>, mut cam: ResMut<camer
             if let Some(j) = sim.world.road_geometry().nodes.values().find(|j| j.bulb.is_some()) {
                 let c = to_bevy(j.center);
                 cam.focus = Vec3::new(c.x, cam.focus.y, c.z);
-                cam.set_zoom(120.0);
+                cam.set_zoom(90.0);
             }
         }
         680 => shot(&mut commands, "6_dead_end"),

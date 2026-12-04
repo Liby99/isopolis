@@ -66,7 +66,8 @@ pub struct JunctionGeom {
     /// Corner fills: (material, inner curve, outer curve) sampled with equal counts.
     pub corners: Vec<(StripKind, Vec<Vec3>, Vec<Vec3>)>,
     pub footprint: Vec<Cell>,
-    /// Paved radius of the turning bulb at a two-way dead end (centered on the node).
+    /// Two-way dead end: the road keeps its width and ends in a rounded
+    /// ("pill") cap with this corner radius; the cap's far edge is at the node.
     pub bulb: Option<f32>,
     /// Junction control resolved from defaults and configuration.
     pub control: ResolvedControl,
@@ -345,14 +346,14 @@ impl NetworkGeometry {
                 leg.lane_trim = leg.trim + if leg.crosswalk { CROSSWALK_ROOM } else { 0.5 };
             }
         }
-        // Two-way dead ends get a round turning bulb; one-way roads just stop.
+        // Two-way dead ends get a rounded end cap within the road's width
+        // (a semicircle when symmetric); one-way roads just stop.
         let mut bulb = None;
         if kind == NodeKind::DeadEnd && legs[0].lanes_in > 0 && legs[0].lanes_out > 0 {
             let leg = &mut legs[0];
-            let hw = leg.paved.0.max(leg.paved.1);
-            let r = (hw + 3.0).max(8.0);
-            leg.trim = (r * r - hw * hw).sqrt();
-            leg.lane_trim = leg.trim;
+            let r = leg.paved.0.min(leg.paved.1);
+            leg.trim = r;
+            leg.lane_trim = r;
             bulb = Some(r);
         }
         let mut control = ResolvedControl::default();
@@ -448,22 +449,34 @@ impl NetworkGeometry {
                     paved.push(li);
                     continue;
                 };
-                // Turning bulb: arc around the far side from the left curb to the right one.
-                let c = jg.center.truncate();
+                // Rounded end cap: left corner arc, the end line at the node, right corner arc.
                 let leg = &jg.legs[0];
-                let (a0, a1) = ((li.truncate() - c).to_angle(), (pts[0].1.truncate() - c).to_angle());
-                let sweep = (a1 - a0).rem_euclid(std::f32::consts::TAU);
-                let k = 32;
-                let ring = |rad: f32| -> Vec<Vec3> {
-                    (0..=k).map(|t| (c + Vec2::from_angle(a0 + sweep * t as f32 / k as f32) * rad).extend(li.z)).collect()
+                let (away, side) = (leg.dir, leg.dir.perp());
+                let c = jg.center.truncate();
+                let band = (leg.outer.0 - leg.paved.0).max(leg.outer.1 - leg.paved.1).max(0.0);
+                let k = 12;
+                let edge = |off: f32| -> Vec<Vec3> {
+                    let mut v = vec![];
+                    // Corner centers sit `r` in from the end and from each curb.
+                    let cl = c + away * r + side * (leg.paved.0 - r);
+                    let cr = c + away * r - side * (leg.paved.1 - r);
+                    let rad = r + off;
+                    for t in 0..=k {
+                        let a = std::f32::consts::FRAC_PI_2 * t as f32 / k as f32;
+                        v.push(cl + (side * a.cos() - away * a.sin()) * rad);
+                    }
+                    for t in 0..=k {
+                        let a = std::f32::consts::FRAC_PI_2 * t as f32 / k as f32;
+                        v.push(cr + (-away * a.cos() - side * a.sin()) * rad);
+                    }
+                    v.into_iter().map(|p| p.extend(li.z)).collect()
                 };
-                let inner = ring(r);
-                paved.extend_from_slice(&inner[1..k]);
-                let band = (leg.outer.0 - leg.paved.0).max(leg.outer.1 - leg.paved.1);
+                let inner = edge(0.0);
+                paved.extend_from_slice(&inner[1..inner.len() - 1]);
                 if let Some(fill) = leg.side_fill.0.or(leg.side_fill.1)
                     && band > 0.1
                 {
-                    corners.push((fill, inner, ring(r + band)));
+                    corners.push((fill, inner, edge(band)));
                 }
                 continue;
             }
