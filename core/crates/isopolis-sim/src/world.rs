@@ -3,10 +3,15 @@
 use crate::command::{Command, CommandError, Outcome, PreviewReport, RoadPlan};
 use crate::terrain::{SEA_LEVEL, Terrain};
 use crate::zoning::{Building, Zone};
+use glam::Vec2;
 use isopolis_geom::{Cell, CellRect, Dir8, Rng, StableHasher};
 use isopolis_network::{
-    DragInput, HalfPos, LaneGraph, NetworkError, NetworkGeometry, NodeId, Piece, RoadCatalog, RoadNetwork, SegmentId,
-    TrafficRules, plan_drag, rules::ALL_ARROWS,
+    DragInput, HalfPos, LaneGraph, ManualProp, NetworkError, NetworkGeometry, NodeId, Piece, PropInstance, RoadCatalog,
+    RoadNetwork, SegmentId, TrafficRules, build_props,
+    catalog::LaneDir,
+    geometry::CURB_HEIGHT,
+    plan_drag,
+    rules::{ALL_ARROWS, LaneRestriction, SegmentConfig, prune_overrides},
 };
 use isopolis_traffic::{Traffic, VehicleKind};
 use serde::{Deserialize, Serialize};
@@ -80,6 +85,8 @@ pub struct World {
     #[serde(skip)]
     lanes: LaneGraph,
     #[serde(skip)]
+    props: Vec<PropInstance>,
+    #[serde(skip)]
     homes: Vec<Cell>,
     #[serde(skip)]
     workplaces: Vec<Cell>,
@@ -107,6 +114,7 @@ impl World {
             catalog: RoadCatalog::builtin(),
             geometry: NetworkGeometry::default(),
             lanes: LaneGraph::default(),
+            props: vec![],
             homes: vec![],
             workplaces: vec![],
             population: 0,
@@ -125,6 +133,11 @@ impl World {
 
     pub fn lanes(&self) -> &LaneGraph {
         &self.lanes
+    }
+
+    /// Road props (generated and placed), derived with the geometry.
+    pub fn props(&self) -> &[PropInstance] {
+        &self.props
     }
 
     pub fn catalog(&self) -> &RoadCatalog {
@@ -205,6 +218,7 @@ impl World {
     fn rebuild_network(&mut self) {
         self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
         self.lanes = LaneGraph::build(&self.roads, &self.catalog, &self.geometry);
+        self.props = build_props(&self.roads, &self.catalog, &self.geometry);
     }
 
     fn rebuild_census(&mut self) {
@@ -351,7 +365,151 @@ impl World {
             Command::SetTurnRestrictions { node, leg, banned } => self.configure(node, Some(leg), |r, n, d| {
                 r.edit_leg(n, d, |l| std::mem::replace(&mut l.banned, banned & ALL_ARROWS) != banned & ALL_ARROWS)
             }),
+            Command::SetSpeedLimit { from, to, kmh } => {
+                if kmh.is_some_and(|k| !(10..=130).contains(&k)) {
+                    return Err(CommandError::Invalid("speed limit must be 10..130 km/h".into()));
+                }
+                let v = kmh.map(|k| k as f32);
+                self.configure_segment(from, to, |c, _, _| std::mem::replace(&mut c.speed_kmh, v) != v)
+            }
+            Command::SetLaneRestriction { from, to, lane, restriction } => {
+                let cat = self.catalog.clone();
+                let mut bad = false;
+                let out = self.configure_segment(from, to, |c, pid, fwd| {
+                    let dir = if fwd { LaneDir::Forward } else { LaneDir::Backward };
+                    if lane as usize >= cat.lane_count(pid, dir) {
+                        bad = true;
+                        return false;
+                    }
+                    match restriction {
+                        LaneRestriction::None => c.restrictions.remove(&(fwd, lane)).is_some(),
+                        r => c.restrictions.insert((fwd, lane), r) != Some(r),
+                    }
+                });
+                if bad {
+                    return Err(CommandError::Invalid(format!("no lane {lane} in that direction")));
+                }
+                out
+            }
+            Command::SetZoneContents { from, to, zone, ref fill } => {
+                let cat = self.catalog.clone();
+                let mut bad = None;
+                let out = self.configure_segment(from, to, |c, pid, fwd| {
+                    let n = cat.zones_of(pid).len();
+                    if zone as usize >= n {
+                        bad = Some(format!("the road has {n} zones"));
+                        return false;
+                    }
+                    // Zones are stored left → right looking from `a` to `b`.
+                    let z = if fwd { zone } else { (n - 1) as u8 - zone };
+                    match fill {
+                        None => c.zones.remove(&z).is_some(),
+                        Some(id) => match cat.fill(id) {
+                            Some(f) if cat.fill_fits(pid, z as usize, f) => c.zones.insert(z, id.clone()).as_ref() != Some(id),
+                            Some(_) => {
+                                bad = Some(format!("\"{id}\" doesn't fit that zone"));
+                                false
+                            }
+                            None => {
+                                bad = Some(format!("unknown fill \"{id}\""));
+                                false
+                            }
+                        },
+                    }
+                });
+                if let Some(b) = bad {
+                    return Err(CommandError::Invalid(b));
+                }
+                out
+            }
+            Command::PlaceProp { ref prop, pos, heading } => self.place_prop(prop, pos, heading),
+            Command::RemoveProps { center, radius } => self.remove_props(center, radius),
         }
+    }
+
+    /// The segment joining the adjacent nodes at `from` and `to`, and whether
+    /// `from → to` runs along it (`a → b`).
+    pub fn segment_between(&self, from: HalfPos, to: HalfPos) -> Option<(SegmentId, bool)> {
+        let (a, b) = (self.roads.node_at(from)?, self.roads.node_at(to)?);
+        self.roads.node_segments(a).iter().find_map(|&s| {
+            let seg = self.roads.segment(s);
+            if seg.a == a && seg.b == b {
+                Some((s, true))
+            } else if seg.a == b && seg.b == a {
+                Some((s, false))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Edit the configuration of one segment (free, undoable). The closure gets
+    /// the segment's preset and whether `from → to` is its forward direction.
+    fn configure_segment(
+        &mut self,
+        from: HalfPos,
+        to: HalfPos,
+        edit: impl FnOnce(&mut SegmentConfig, isopolis_network::PresetId, bool) -> bool,
+    ) -> Result<Outcome, CommandError> {
+        let (sid, fwd) =
+            self.segment_between(from, to).ok_or_else(|| CommandError::Invalid("no road directly joins those nodes".into()))?;
+        let pid = self.roads.segment(sid).preset;
+        if !self.roads.rules.edit_segment(sid, |c| edit(c, pid, fwd)) {
+            return Err(CommandError::NoEffect);
+        }
+        self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
+        self.on_network_changed();
+        Ok(Outcome::default())
+    }
+
+    fn place_prop(&mut self, prop: &str, pos: Vec2, heading: f32) -> Result<Outcome, CommandError> {
+        let def = self
+            .catalog
+            .prop_id(prop)
+            .map(|i| &self.catalog.props[i])
+            .ok_or_else(|| CommandError::Invalid(format!("unknown prop \"{prop}\"")))?;
+        if !def.placeable {
+            return Err(CommandError::Invalid(format!("{} can't be placed by hand", def.name)));
+        }
+        let cell = Cell::from_world(pos);
+        if !self.bounds().contains(cell) {
+            return Err(CommandError::OutOfBounds(cell));
+        }
+        if self.terrain.is_underwater(cell) {
+            return Err(CommandError::Underwater(cell));
+        }
+        if self.props.iter().any(|p| p.pos.truncate().distance(pos) < 0.5) {
+            return Err(CommandError::Invalid("another prop is in the way".into()));
+        }
+        const PROP_COST: i64 = 20;
+        self.charge(PROP_COST)?;
+        // The ground under roads is graded to the road; sidewalks sit a curb higher.
+        let lift = if self.is_road_cell(cell) { CURB_HEIGHT } else { 0.0 };
+        let z = self.terrain.height_at(pos) + lift;
+        self.roads.manual_props.push(ManualProp { prop: prop.to_string(), pos: pos.extend(z), heading });
+        self.props = build_props(&self.roads, &self.catalog, &self.geometry);
+        self.rev.network += 1;
+        Ok(Outcome { cost: PROP_COST, cells_changed: 1, ..Default::default() })
+    }
+
+    fn remove_props(&mut self, center: Vec2, radius: f32) -> Result<Outcome, CommandError> {
+        if !(0.1..=50.0).contains(&radius) {
+            return Err(CommandError::Invalid("radius must be 0.1..50 m".into()));
+        }
+        let near = |p: glam::Vec3| p.truncate().distance(center) <= radius;
+        let before = self.roads.manual_props.len();
+        self.roads.manual_props.retain(|m| !near(m.pos));
+        let mut n = (before - self.roads.manual_props.len()) as u32;
+        for p in self.props.iter().filter(|p| !p.manual && near(p.pos)) {
+            self.roads.hidden_props.push(p.pos.truncate());
+            n += 1;
+        }
+        if n == 0 {
+            return Err(CommandError::NoEffect);
+        }
+        self.props = build_props(&self.roads, &self.catalog, &self.geometry);
+        self.rev.network += 1;
+        Ok(Outcome { cost: 0, cells_changed: n, ..Default::default() })
     }
 
     /// Edit the traffic configuration of a junction (free, undoable).
@@ -378,7 +536,7 @@ impl World {
         }
         self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
         self.on_network_changed();
-        Ok(Outcome { cost: 0, cells_changed: 0 })
+        Ok(Outcome::default())
     }
 
     /// Plan a road drag against the current world without applying it.
@@ -428,7 +586,12 @@ impl World {
                 affected.extend(net.node_segments(n).iter().copied());
             }
         }
-        let geom = NetworkGeometry::build(&net, cat);
+        let mut geom = NetworkGeometry::build(&net, cat);
+        // Overrides that no longer fit the upgraded roads are dropped (with notices).
+        let notices = prune_overrides(&mut net, cat, &geom);
+        if !notices.is_empty() {
+            geom = NetworkGeometry::build(&net, cat);
+        }
         let mut cells: BTreeSet<Cell> = BTreeSet::new();
         let base = cat.base_of(pid);
         for &sid in &new_ids {
@@ -485,7 +648,7 @@ impl World {
                 }
             }
         }
-        Ok(StagedRoad { pieces, net, geom, new_ids, cells, cost, error })
+        Ok(StagedRoad { pieces, net, geom, new_ids, cells, cost, error, notices })
     }
 
     fn build_road(&mut self, from: HalfPos, to: HalfPos, preset: &str, curve: Option<u8>) -> Result<Outcome, CommandError> {
@@ -510,7 +673,7 @@ impl World {
         self.grade_terrain(&st.cells, true);
         self.rebuild_census();
         self.on_network_changed();
-        Ok(Outcome { cost: st.cost, cells_changed: st.cells.len() as u32 })
+        Ok(Outcome { cost: st.cost, cells_changed: st.cells.len() as u32, notices: st.notices })
     }
 
     /// Flatten terrain under roads to their grading targets. With `blend`, also
@@ -595,6 +758,10 @@ impl World {
             }
         }
         changed += bld;
+        let manual = self.roads.manual_props.len();
+        self.roads.manual_props.retain(|m| !rect.contains(Cell::from_world(m.pos.truncate())));
+        let props_gone = manual != self.roads.manual_props.len();
+        changed += (manual - self.roads.manual_props.len()) as u32;
         if changed == 0 {
             return Err(CommandError::NoEffect);
         }
@@ -611,8 +778,11 @@ impl World {
             }
             self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
             self.on_network_changed();
+        } else if props_gone {
+            self.props = build_props(&self.roads, &self.catalog, &self.geometry);
+            self.rev.network += 1;
         }
-        Ok(Outcome { cost, cells_changed: changed })
+        Ok(Outcome { cost, cells_changed: changed, ..Default::default() })
     }
 
     fn zone_rect(&mut self, rect: CellRect, zone: Zone) -> Result<Outcome, CommandError> {
@@ -640,7 +810,7 @@ impl World {
             self.rev.buildings += 1;
             self.rebuild_census();
         }
-        Ok(Outcome { cost, cells_changed: changed })
+        Ok(Outcome { cost, cells_changed: changed, ..Default::default() })
     }
 
     fn terraform(&mut self, center: Cell, radius: f32, delta: f32) -> Result<Outcome, CommandError> {
@@ -664,7 +834,7 @@ impl World {
             .copied()
             .collect();
         self.grade_terrain(&area, false);
-        Ok(Outcome { cost, cells_changed: (radius * radius * std::f32::consts::PI) as u32 })
+        Ok(Outcome { cost, cells_changed: (radius * radius * std::f32::consts::PI) as u32, ..Default::default() })
     }
 
     fn clip(&self, rect: CellRect) -> Result<CellRect, CommandError> {
@@ -681,6 +851,7 @@ impl World {
     fn on_network_changed(&mut self) {
         let old = std::mem::replace(&mut self.lanes, LaneGraph::build(&self.roads, &self.catalog, &self.geometry));
         self.traffic.remap(&old, &self.lanes);
+        self.props = build_props(&self.roads, &self.catalog, &self.geometry);
         self.rev.network += 1;
     }
 
@@ -843,6 +1014,7 @@ struct StagedRoad {
     cells: Vec<Cell>,
     cost: i64,
     error: Option<CommandError>,
+    notices: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1005,5 +1177,68 @@ mod tests {
             w.apply(&Command::SetJunctionControl { node: HalfPos::new(1, 1), control: None }),
             Err(CommandError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn segment_config_props_and_upgrades() {
+        use isopolis_network::rules::LaneRestriction;
+        let mut w = flat_world();
+        let (a, b) = (HalfPos::new(20, 40), HalfPos::new(100, 40));
+        let road = |preset: &str| Command::BuildRoad { from: a, to: b, preset: preset.into(), curve: None };
+        w.apply(&road("garden_boulevard")).unwrap();
+        let (sid, _) = w.segment_between(a, b).unwrap();
+        // Speed limit reaches the lanes.
+        w.apply(&Command::SetSpeedLimit { from: a, to: b, kmh: Some(30) }).unwrap();
+        assert!(
+            w.lanes()
+                .lanes
+                .iter()
+                .filter(|l| l.mode == isopolis_network::LaneMode::Car)
+                .all(|l| l.speed_limit < 30.0 / 3.6 + 0.01)
+        );
+        assert!(w.apply(&Command::SetSpeedLimit { from: a, to: b, kmh: Some(300) }).is_err());
+        // Lane restriction, seen from b → a.
+        w.apply(&Command::SetLaneRestriction { from: b, to: a, lane: 1, restriction: LaneRestriction::BusOnly }).unwrap();
+        assert_eq!(w.roads.rules.segment(sid).unwrap().restrictions.get(&(false, 1)), Some(&LaneRestriction::BusOnly));
+        assert!(
+            w.apply(&Command::SetLaneRestriction { from: a, to: b, lane: 7, restriction: LaneRestriction::BusOnly }).is_err()
+        );
+        // Zone contents: the median (zone 1) gets bricks; an edge fill there is refused.
+        w.apply(&Command::SetZoneContents { from: a, to: b, zone: 1, fill: Some("bricks".into()) }).unwrap();
+        assert!(w.apply(&Command::SetZoneContents { from: a, to: b, zone: 1, fill: Some("sidewalk".into()) }).is_err());
+        let trees = w.catalog().prop_id("tree").unwrap();
+        assert!(!w.props().iter().any(|p| p.prop as usize == trees), "bricks replaced the garden median");
+        // Upgrading to another preset of the same base keeps everything.
+        let out = w.apply(&road("plain_avenue")).unwrap();
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
+        let (sid, _) = w.segment_between(a, b).unwrap();
+        let cfg = w.roads.rules.segment(sid).unwrap();
+        assert_eq!(cfg.zones.get(&1).map(String::as_str), Some("bricks"));
+        assert_eq!(cfg.speed_kmh, Some(30.0));
+        // A different base drops what no longer fits, with notices.
+        let out = w.apply(&road("one_way_wide_4")).unwrap();
+        let (sid, _) = w.segment_between(a, b).unwrap();
+        let cfg = w.roads.rules.segment(sid).cloned().unwrap_or_default();
+        assert!(cfg.restrictions.is_empty(), "no lanes run b → a any more");
+        assert!(!out.notices.is_empty());
+        assert_eq!(cfg.speed_kmh, Some(30.0));
+        // Props: place, refuse a duplicate, remove placed and generated ones.
+        let pos = glam::Vec2::new(500.0, 300.0);
+        w.apply(&Command::PlaceProp { prop: "bench".into(), pos, heading: 0.0 }).unwrap();
+        assert!(w.apply(&Command::PlaceProp { prop: "bench".into(), pos, heading: 0.0 }).is_err());
+        assert!(w.apply(&Command::PlaceProp { prop: "median_lamp".into(), pos: pos + 5.0, heading: 0.0 }).is_err());
+        assert!(w.props().iter().any(|p| p.manual));
+        w.apply(&Command::RemoveProps { center: pos, radius: 1.0 }).unwrap();
+        assert!(!w.props().iter().any(|p| p.manual));
+        let n = w.props().len();
+        let gen_pos = w.props()[0].pos.truncate();
+        w.apply(&Command::RemoveProps { center: gen_pos, radius: 0.5 }).unwrap();
+        assert!(w.props().len() < n);
+        // Hidden props stay hidden through an unrelated rebuild; undo restores them.
+        w.apply(&Command::SetSpeedLimit { from: a, to: b, kmh: None }).unwrap();
+        assert!(w.props().len() < n);
+        w.undo();
+        w.undo();
+        assert_eq!(w.props().len(), n);
     }
 }

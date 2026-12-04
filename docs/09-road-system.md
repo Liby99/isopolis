@@ -133,9 +133,9 @@ Stored per segment end, lane or junction as **overrides on top of defaults**. Wi
 | Zone contents (sidewalk, bike, parking, planting, median type, tram) | Segment zone |
 | Parking allowed / time-of-day rules | Parking zone |
 
-Only a subset is editable in the first milestones (crosswalks, junction control, lane arrows). The data model holds all of it from the start.
+Editable today: everything above except signal timings and parking rules, which have data but no command yet.
 
-Junction settings are keyed by node and the 8-direction of the leg, not by segment id, so they survive when a new road splits a leg. Segment settings are copied to both halves of a split. Settings of removed nodes and segments are dropped. Commands: `SetJunctionControl`, `SetCrosswalk`, `SetLaneArrows`, `SetLegPriority`, `SetTurnRestrictions` (free, undoable).
+Junction settings are keyed by node and the 8-direction of the leg, not by segment id, so they survive when a new road splits a leg. Segment settings are copied to both halves of a split. Settings of removed nodes and segments are dropped. Commands: `SetJunctionControl`, `SetCrosswalk`, `SetLaneArrows`, `SetLegPriority`, `SetTurnRestrictions` (free, undoable). Segment settings are addressed by the two end nodes, and the direction `from → to` gives lanes and zones their meaning: `SetSpeedLimit` (10–130 km/h), `SetLaneRestriction` (lane counted from the curb among those travelling `from → to`), and `SetZoneContents` (zone counted left → right looking from `from`; the fill must have the zone's role and fit its width).
 
 ## 8. Props
 
@@ -144,12 +144,18 @@ Junction settings are keyed by node and the 8-direction of the leg, not by segme
 - Players can also place, move and remove props by hand. Manual props are stored separately and survive regeneration.
 - Props are purely visual and never affect traffic.
 
+Implemented (milestone 3):
+
+- The catalog lists **fills** (named zone contents with a role, edge or median, and strips), **props** (id, model, cosmetic variants, whether players may place them) and **prop rules**: `Along` places a prop every N m on a strip kind (inner edge, center or outer edge of the strip), and `CrosswalkEnds` puts bollards where a crosswalk meets a sidewalk. Strips can have a **fallback** strip used when the zone is too narrow (on diagonals), before optional strips are dropped.
+- Generated props are derived with the geometry. Junction control adds stop signs, yield signs, and signal poles with a mast arm over the arriving lanes plus a far-side head.
+- `PlaceProp` (placeable props only, $20) stores a manual prop. `RemoveProps` deletes manual props near a point and hides generated ones: their positions are stored, and generated props within 1 m of a hidden position stay hidden through regeneration. Bulldozing removes manual props in the area.
+
 ## 9. Upgrades in place
 
 - **Same base:** switching presets or zone contents is a configuration change. No rebuild.
 - **Same width, different base** (e.g. `street` → `one_way`): segment geometry is regenerated; nodes stay.
-- **Width 1 → 2:** the centerline moves by half a cell (cell centers → cell boundary; on diagonals, 2- → 3-cell staircase). The tool asks which side to widen toward, claims the cells on that side (demolishing what's there, with cost and preview), and moves the affected nodes. **Width 2 → 1** releases cells.
-- Upgrades keep configuration overrides where they still apply (matching lanes) and drop the rest, with a notice.
+- **Width 1 → 2 (not planned for now):** the centerline moves by half a cell (cell centers → cell boundary; on diagonals, 2- → 3-cell staircase). The tool asks which side to widen toward, claims the cells on that side (demolishing what's there, with cost and preview), and moves the affected nodes. **Width 2 → 1** releases cells.
+- Upgrades keep configuration overrides where they still apply (matching lanes) and drop the rest, with a notice. Implemented: after an upgrade, zone fills that no longer fit, restrictions of lanes that are gone and arrows of junction lanes that are gone are dropped, and each drop is reported in `Outcome::notices`. Speed limits always carry over.
 
 ## 10. Terrain
 
@@ -199,8 +205,9 @@ Derived (never saved): footprints, cross-section meshes, junction polygons, lane
 3. **Zones and props:**
    - zone contents with fallbacks;
    - prop catalog, procedural and manual placement;
-   - upgrades in place, including width changes;
+   - upgrades in place at the same width;
    - tools for editing configuration.
+   - Done. Width changes (1 ↔ 2 cells) are left out for now.
 
 ## 13. Open questions
 

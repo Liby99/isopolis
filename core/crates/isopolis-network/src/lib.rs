@@ -13,6 +13,7 @@ pub mod lanes;
 pub mod lattice;
 pub mod network;
 pub mod planner;
+pub mod props;
 mod routing;
 pub mod rules;
 
@@ -22,6 +23,7 @@ pub use lanes::{Junction, JunctionLeg, Lane, LaneGraph, LaneId, LaneKey, LaneKin
 pub use lattice::HalfPos;
 pub use network::{NodeId, Piece, RoadNetwork, SegmentId, Shape};
 pub use planner::{DragInput, plan_drag};
+pub use props::{ManualProp, PropInstance, build_props};
 pub use routing::{LANE_CHANGE_COST, route, route_with};
 pub use rules::{Arrows, JunctionControl, LegControl, Light, TrafficRules};
 

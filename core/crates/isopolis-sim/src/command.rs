@@ -1,7 +1,9 @@
 //! The command layer: every state change goes through a [`Command`].
 
 use crate::zoning::Zone;
+use glam::Vec2;
 use isopolis_geom::{Cell, CellRect, Dir8};
+use isopolis_network::rules::LaneRestriction;
 use isopolis_network::{Arrows, HalfPos, JunctionControl, NetworkError, Piece};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,20 @@ pub enum Command {
     SetLegPriority { node: HalfPos, leg: Dir8, priority: Option<bool> },
     /// Movements banned from a leg (turn restrictions); 0 clears them.
     SetTurnRestrictions { node: HalfPos, leg: Dir8, banned: Arrows },
+    /// Speed limit of the road between the adjacent nodes `from` and `to`. `None` restores the default.
+    SetSpeedLimit { from: HalfPos, to: HalfPos, kmh: Option<u16> },
+    /// Restriction of one lane of the road between `from` and `to`. `lane` counts from
+    /// the curb among the lanes travelling `from → to`.
+    SetLaneRestriction { from: HalfPos, to: HalfPos, lane: u8, restriction: LaneRestriction },
+    /// Contents of one zone (sidewalk, verge, median…) of the road between `from` and `to`.
+    /// `zone` counts the preset's zones left → right looking from `from` to `to`;
+    /// `fill` is a catalog fill id, `None` restores the preset's own.
+    SetZoneContents { from: HalfPos, to: HalfPos, zone: u8, fill: Option<String> },
+    /// Place a catalog prop at a ground position (sim metres), facing `heading` (radians from +x).
+    PlaceProp { prop: String, pos: Vec2, heading: f32 },
+    /// Remove props within `radius` m of `center`: placed props are deleted, generated
+    /// ones are hidden (and stay hidden when the road regenerates them).
+    RemoveProps { center: Vec2, radius: f32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -56,6 +72,9 @@ pub enum CommandError {
 pub struct Outcome {
     pub cost: i64,
     pub cells_changed: u32,
+    /// Things the player should know (e.g. overrides an upgrade had to drop).
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// Report from previewing a plan on a forked world.

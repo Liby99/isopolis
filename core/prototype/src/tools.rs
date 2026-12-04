@@ -6,10 +6,11 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use isopolis_sim::geom::Dir8;
 use isopolis_sim::geom::{CELL, Cell, CellRect};
-use isopolis_sim::network::geometry::NodeKind;
+use isopolis_sim::network::catalog::{LaneDir, SectionKind};
+use isopolis_sim::network::geometry::{NodeKind, sample_line};
 use isopolis_sim::network::network::shape_centerline;
-use isopolis_sim::network::rules::{self, UTURN};
-use isopolis_sim::network::{Arrows, HalfPos, JunctionControl, NodeId, PresetId, RoadCatalog};
+use isopolis_sim::network::rules::{self, LaneRestriction, UTURN};
+use isopolis_sim::network::{Arrows, HalfPos, JunctionControl, NodeId, PresetId, RoadCatalog, SegmentId};
 use isopolis_sim::{Command, RoadPlan, World, Zone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,10 @@ pub enum Tool {
     Lower,
     /// Traffic rules at junctions: control, crosswalks, lane arrows.
     Junction,
+    /// Per-road settings: speed limit, lane restrictions, zone contents.
+    RoadSettings,
+    /// Place and remove props.
+    Props,
 }
 
 /// Presets of a given base width, in catalog order.
@@ -44,6 +49,8 @@ impl Tool {
             Tool::Raise => "Raise terrain",
             Tool::Lower => "Lower terrain",
             Tool::Junction => "Junction rules",
+            Tool::RoadSettings => "Road settings",
+            Tool::Props => "Props",
         }
     }
 }
@@ -65,6 +72,9 @@ struct ToolState {
     plan: Option<((HalfPos, HalfPos, PresetId, Option<u8>), RoadPlan)>,
     message: String,
     terraform_cooldown: f32,
+    /// Selected placeable prop (index among placeable props) and its heading.
+    prop_idx: usize,
+    prop_heading: f32,
 }
 
 #[derive(Component)]
@@ -86,6 +96,8 @@ impl Plugin for ToolsPlugin {
             plan: None,
             message: "Welcome to Isopolis. Press H to toggle help.".into(),
             terraform_cooldown: 0.0,
+            prop_idx: 0,
+            prop_heading: 0.0,
         })
         .add_systems(Startup, spawn_hud)
         .add_systems(Update, (select_tool, pick, use_tool, draw_preview, update_hud).chain());
@@ -96,7 +108,9 @@ const HELP: &str = "\
 [1] Road, 1 cell wide (press again to cycle)  [2] Road, 2 cells wide (cycle)  [C] Curves on/off  [V] Curve size
 [3] Residential  [4] Commercial  [5] Office  [6] Industrial  [7] De-zone
 [8] Bulldoze  [9] Raise  [0] Lower  [Esc] Inspect   — drag with left mouse to apply
-[J] Junction rules: click = cycle control, Shift+click = cycle lane arrows, Alt+click = crosswalk, Backspace = reset
+[J] Junction rules: click = control, Shift+click = lane arrows, Alt+click = crosswalk, Cmd+click = priority, T = turn bans, Backspace = reset
+[K] Road settings: click = speed limit, Shift+click = lane restriction, Alt+click = zone contents, Backspace = reset
+[P] Props (press again to cycle): click = place, R = rotate, Backspace = remove near cursor
 [Q/E] Rotate view  [WASD / right-drag] Pan  [Scroll / +-] Zoom
 [Space] Pause  [ [ / ] ] Sim speed  [Cmd/Ctrl+Z] Undo  [H] Help";
 
@@ -124,6 +138,8 @@ fn select_tool(keys: Res<ButtonInput<KeyCode>>, mut ts: ResMut<ToolState>, mut s
         (KeyCode::Digit9, Tool::Raise),
         (KeyCode::Digit0, Tool::Lower),
         (KeyCode::KeyJ, Tool::Junction),
+        (KeyCode::KeyK, Tool::RoadSettings),
+        (KeyCode::KeyP, Tool::Props),
         (KeyCode::Escape, Tool::Inspect),
     ];
     for (k, t) in map {
@@ -134,6 +150,9 @@ fn select_tool(keys: Res<ButtonInput<KeyCode>>, mut ts: ResMut<ToolState>, mut s
                 let n = presets_of_width(sim.world.catalog(), w).len();
                 let i = &mut ts.preset_idx[w as usize - 1];
                 *i = (*i + 1) % n;
+            }
+            if t == Tool::Props && ts.tool == Tool::Props {
+                ts.prop_idx += 1;
             }
             ts.tool = t;
             ts.drag_start = None;
@@ -236,12 +255,22 @@ fn use_tool(
             let Some(t) = junction_target(world, hw) else {
                 return;
             };
-            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            let (shift, alt, cmd) = modifiers(&keys);
             let cmds: Vec<Command> = if keys.just_pressed(KeyCode::Backspace) {
                 junction_reset(world, &t)
+            } else if keys.just_pressed(KeyCode::KeyT) {
+                const BANS: [Arrows; 6] = [0, rules::LEFT, rules::LEFT | UTURN, UTURN, rules::RIGHT, rules::STRAIGHT];
+                let i = BANS.iter().position(|b| *b == t.banned).map_or(1, |i| (i + 1) % BANS.len());
+                vec![Command::SetTurnRestrictions { node: t.pos, leg: t.leg, banned: BANS[i] }]
             } else if !mouse.just_pressed(MouseButton::Left) {
                 vec![]
+            } else if cmd {
+                let next = match t.priority {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                vec![Command::SetLegPriority { node: t.pos, leg: t.leg, priority: next }]
             } else if alt {
                 vec![Command::SetCrosswalk { node: t.pos, leg: t.leg, on: Some(!t.crosswalk) }]
             } else if shift {
@@ -264,6 +293,89 @@ fn use_tool(
                 ts.message = match world.apply_plan(&cmds) {
                     Ok(_) => junction_summary(world, &t),
                     Err((_, e)) => format!("Cannot change junction: {e}"),
+                };
+            }
+        }
+        Tool::RoadSettings => {
+            let Some(hw) = ts.hover_world else { return };
+            let Some(t) = segment_target(world, hw) else { return };
+            let (shift, alt, _) = modifiers(&keys);
+            let cat = world.catalog();
+            let cfg = world.roads.rules.segment(t.sid).cloned().unwrap_or_default();
+            let cmds: Vec<Command> = if keys.just_pressed(KeyCode::Backspace) {
+                let mut v = vec![];
+                if cfg.speed_kmh.is_some() {
+                    v.push(Command::SetSpeedLimit { from: t.a, to: t.b, kmh: None });
+                }
+                for &(fwd, lane) in cfg.restrictions.keys() {
+                    let (from, to) = if fwd { (t.a, t.b) } else { (t.b, t.a) };
+                    v.push(Command::SetLaneRestriction { from, to, lane, restriction: LaneRestriction::None });
+                }
+                for &zone in cfg.zones.keys() {
+                    v.push(Command::SetZoneContents { from: t.a, to: t.b, zone, fill: None });
+                }
+                v
+            } else if !mouse.just_pressed(MouseButton::Left) {
+                vec![]
+            } else if alt {
+                match t.zone {
+                    Some(z) => {
+                        let options: Vec<&str> =
+                            cat.fills.iter().filter(|f| cat.fill_fits(t.preset, z as usize, f)).map(|f| f.id.as_str()).collect();
+                        let cur = cfg.zones.get(&z).and_then(|id| options.iter().position(|o| o == id));
+                        let fill = match cur {
+                            None => options.first().map(|s| s.to_string()),
+                            Some(i) => options.get(i + 1).map(|s| s.to_string()),
+                        };
+                        vec![Command::SetZoneContents { from: t.a, to: t.b, zone: z, fill }]
+                    }
+                    None => vec![],
+                }
+            } else if shift {
+                match t.lane {
+                    Some((fwd, lane)) => {
+                        let cur = cfg.restrictions.get(&(fwd, lane)).copied().unwrap_or_default();
+                        let next = match cur {
+                            LaneRestriction::None => LaneRestriction::BusOnly,
+                            LaneRestriction::BusOnly => LaneRestriction::NoTrucks,
+                            LaneRestriction::NoTrucks => LaneRestriction::None,
+                        };
+                        let (from, to) = if fwd { (t.a, t.b) } else { (t.b, t.a) };
+                        vec![Command::SetLaneRestriction { from, to, lane, restriction: next }]
+                    }
+                    None => vec![],
+                }
+            } else {
+                const SPEEDS: [Option<u16>; 5] = [None, Some(30), Some(50), Some(70), Some(90)];
+                let cur = cfg.speed_kmh.map(|k| k.round() as u16);
+                let i = SPEEDS.iter().position(|s| *s == cur).map_or(0, |i| (i + 1) % SPEEDS.len());
+                vec![Command::SetSpeedLimit { from: t.a, to: t.b, kmh: SPEEDS[i] }]
+            };
+            if !cmds.is_empty() {
+                ts.message = match world.apply_plan(&cmds) {
+                    Ok(_) => segment_summary(world, t.a, t.b),
+                    Err((_, e)) => format!("Cannot change road: {e}"),
+                };
+            }
+        }
+        Tool::Props => {
+            let Some(hw) = ts.hover_world else { return };
+            if keys.just_pressed(KeyCode::KeyR) {
+                ts.prop_heading = (ts.prop_heading + std::f32::consts::FRAC_PI_4) % std::f32::consts::TAU;
+            }
+            let cmd = if keys.just_pressed(KeyCode::Backspace) {
+                Some(Command::RemoveProps { center: hw, radius: 1.5 })
+            } else if mouse.just_pressed(MouseButton::Left) {
+                let id = selected_prop(world, &ts).map(|i| world.catalog().props[i].id.clone()).unwrap_or_default();
+                Some(Command::PlaceProp { prop: id, pos: hw, heading: ts.prop_heading })
+            } else {
+                None
+            };
+            if let Some(cmd) = cmd {
+                ts.message = match world.apply(&cmd) {
+                    Ok(o) if matches!(cmd, Command::RemoveProps { .. }) => format!("Removed {} prop(s).", o.cells_changed),
+                    Ok(o) => format!("Placed: -${}", o.cost),
+                    Err(e) => format!("Cannot do that: {e}"),
                 };
             }
         }
@@ -312,7 +424,8 @@ fn use_tool(
                 let id = world.catalog().preset(preset).id.clone();
                 let name = world.catalog().preset(preset).name.clone();
                 ts.message = match world.apply(&Command::BuildRoad { from: key.0, to: key.1, preset: id, curve: key.3 }) {
-                    Ok(o) => format!("{name}: {} cells, -${}", o.cells_changed, o.cost),
+                    Ok(o) if o.notices.is_empty() => format!("{name}: {} cells, -${}", o.cells_changed, o.cost),
+                    Ok(o) => format!("{name}: {} cells, -${}\n  {}", o.cells_changed, o.cost, o.notices.join("\n  ")),
                     Err(e) => format!("Cannot build {name}: {e}"),
                 };
             }
@@ -347,6 +460,106 @@ struct JunctionTarget {
     /// (lane index from the curb, current arrows, arrows it may get)
     lane: Option<(u8, Arrows, Arrows)>,
     custom_arrow: bool,
+    priority: Option<bool>,
+    banned: Arrows,
+}
+
+fn modifiers(keys: &ButtonInput<KeyCode>) -> (bool, bool, bool) {
+    let any = |a, b| keys.pressed(a) || keys.pressed(b);
+    (
+        any(KeyCode::ShiftLeft, KeyCode::ShiftRight),
+        any(KeyCode::AltLeft, KeyCode::AltRight),
+        any(KeyCode::SuperLeft, KeyCode::SuperRight) || any(KeyCode::ControlLeft, KeyCode::ControlRight),
+    )
+}
+
+/// The road (and zone, lane) under the cursor.
+struct SegmentTarget {
+    sid: SegmentId,
+    /// End nodes: `a → b` is the segment's forward direction.
+    a: HalfPos,
+    b: HalfPos,
+    preset: PresetId,
+    /// Zone index (left → right looking from `a` to `b`).
+    zone: Option<u8>,
+    /// (forward, lane index from the curb) of the car lane under the cursor.
+    lane: Option<(bool, u8)>,
+}
+
+fn segment_target(world: &World, hw: Vec2) -> Option<SegmentTarget> {
+    let geom = world.road_geometry();
+    let (sid, s, dist) = geom
+        .segs
+        .iter()
+        .flat_map(|(sid, sg)| {
+            sg.line.windows(2).map(move |w| {
+                let (a, b) = (w[0].p, w[1].p);
+                let ab = b - a;
+                let t = ((hw - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                (*sid, w[0].s + t * (w[1].s - w[0].s), (a + ab * t).distance(hw))
+            })
+        })
+        .min_by(|x, y| x.2.total_cmp(&y.2))?;
+    let sg = &geom.segs[&sid];
+    let (p, d) = sample_line(&sg.line, s);
+    let sec = geom.section_at(&world.roads, world.catalog(), sid, d);
+    if dist > sec.total * 0.5 + 0.5 {
+        return None;
+    }
+    let lat = (hw - p).dot(d.perp());
+    let mid = |st: &isopolis_sim::network::catalog::SectionStrip| (st.left + st.right) * 0.5;
+    let inside = |st: &isopolis_sim::network::catalog::SectionStrip| lat >= st.left.min(st.right) && lat <= st.left.max(st.right);
+    let mut strips = sec.strips.clone();
+    strips.sort_by(|x, y| mid(y).total_cmp(&mid(x)));
+    // Zones are runs of fill strips between lanes, left to right.
+    let (mut zone, mut runs, mut in_fill) = (None, 0u8, false);
+    for st in &strips {
+        if matches!(st.kind, SectionKind::Fill(..)) {
+            if !in_fill {
+                runs += 1;
+                in_fill = true;
+            }
+            if inside(st) {
+                zone = Some(runs - 1);
+            }
+        } else {
+            in_fill = false;
+        }
+    }
+    let preset = world.roads.segment(sid).preset;
+    if runs as usize != world.catalog().zones_of(preset).len() {
+        zone = None;
+    }
+    // Lanes count from the curb: forward lanes sit right (negative), backward left.
+    let lane = [(true, LaneDir::Forward), (false, LaneDir::Backward)].into_iter().find_map(|(fwd, dir)| {
+        let mut ls: Vec<_> = strips.iter().filter(|st| st.kind == SectionKind::Lane(dir)).collect();
+        ls.sort_by(|x, y| if fwd { mid(x).total_cmp(&mid(y)) } else { mid(y).total_cmp(&mid(x)) });
+        ls.iter().position(|st| inside(st)).map(|k| (fwd, k as u8))
+    });
+    let seg = world.roads.segment(sid);
+    Some(SegmentTarget { sid, a: world.roads.node(seg.a).pos, b: world.roads.node(seg.b).pos, preset, zone, lane })
+}
+
+fn segment_summary(world: &World, a: HalfPos, b: HalfPos) -> String {
+    let Some((sid, _)) = world.segment_between(a, b) else { return String::new() };
+    let cat = world.catalog();
+    let pid = world.roads.segment(sid).preset;
+    let p = cat.preset(pid);
+    let cfg = world.roads.rules.segment(sid).cloned().unwrap_or_default();
+    let speed = match cfg.speed_kmh {
+        Some(k) => format!("{k:.0} km/h (custom)"),
+        None => format!("{:.0} km/h", cat.base_of(pid).speed_kmh),
+    };
+    let restr: Vec<String> =
+        cfg.restrictions.iter().map(|((fwd, l), r)| format!("{} lane {l}: {r:?}", if *fwd { "fwd" } else { "back" })).collect();
+    let zones: Vec<String> =
+        cfg.zones.iter().map(|(z, id)| format!("zone {z}: {}", cat.fill(id).map(|f| f.name.as_str()).unwrap_or(id))).collect();
+    format!("{}: {speed}\n  {}\n  {}", p.name, restr.join(", "), zones.join(", "))
+}
+
+fn selected_prop(world: &World, ts: &ToolState) -> Option<usize> {
+    let list: Vec<usize> = world.catalog().props.iter().enumerate().filter(|(_, p)| p.placeable).map(|(i, _)| i).collect();
+    (!list.is_empty()).then(|| list[ts.prop_idx % list.len()])
 }
 
 fn junction_target(world: &World, hw: Vec2) -> Option<JunctionTarget> {
@@ -393,6 +606,8 @@ fn junction_target(world: &World, hw: Vec2) -> Option<JunctionTarget> {
         control_cfg: cfg.and_then(|c| c.control),
         lane,
         custom_arrow,
+        priority: leg_cfg.and_then(|c| c.priority),
+        banned: leg_cfg.map_or(0, |c| c.banned),
     })
 }
 
@@ -544,6 +759,24 @@ fn draw_preview(mut gizmos: Gizmos, ts: Res<ToolState>, sim: Res<Sim>) {
                 gizmos.line(up(c + l.dir * 6.0), up(c + l.dir * (l.lane_trim + 4.0)), color);
             }
         }
+        (Tool::RoadSettings, _) => {
+            let Some(hw) = ts.hover_world else { return };
+            let Some(tg) = segment_target(&sim.world, hw) else { return };
+            let sg = &sim.world.road_geometry().segs[&tg.sid];
+            let z = sim.world.roads.node(sim.world.roads.segment(tg.sid).a).elevation + 1.0;
+            for w in sg.line.windows(2) {
+                gizmos.line(to_bevy(w[0].p.extend(z)), to_bevy(w[1].p.extend(z)), Color::srgb(1.0, 0.85, 0.2));
+            }
+        }
+        (Tool::Props, _) => {
+            let Some(hw) = ts.hover_world else { return };
+            let z = t.height_at(hw).max(0.0) + 0.5;
+            let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let c = to_bevy(hw.extend(z));
+            gizmos.circle(Isometry3d::new(c, flat), 1.5, Color::srgb(0.4, 1.0, 0.5));
+            let tip = hw + Vec2::from_angle(ts.prop_heading) * 2.0;
+            gizmos.line(c, to_bevy(tip.extend(z)), Color::srgb(0.4, 1.0, 0.5));
+        }
         (Tool::Raise | Tool::Lower, _) => {
             cell_outline(
                 &mut gizmos,
@@ -615,6 +848,18 @@ fn tool_label(w: &World, ts: &ToolState) -> String {
                 format!("Junction rules — {} ({:?} leg){lane}", w.road_geometry().nodes[&t.node].control.control.name(), t.leg)
             }
             None => "Junction rules — hover a junction".into(),
+        },
+        Tool::RoadSettings => match ts.hover_world.and_then(|hw| segment_target(w, hw)) {
+            Some(t) => {
+                let zone = t.zone.map(|z| format!("   zone {z}")).unwrap_or_default();
+                let lane = t.lane.map(|(f, l)| format!("   {} lane {l}", if f { "fwd" } else { "back" })).unwrap_or_default();
+                format!("Road settings — {}{zone}{lane}", w.catalog().preset(t.preset).name)
+            }
+            None => "Road settings — hover a road".into(),
+        },
+        Tool::Props => match selected_prop(w, ts) {
+            Some(i) => format!("Props — {} (heading {:.0}°)", w.catalog().props[i].name, ts.prop_heading.to_degrees()),
+            None => "Props — none placeable".into(),
         },
         t => t.label().into(),
     }

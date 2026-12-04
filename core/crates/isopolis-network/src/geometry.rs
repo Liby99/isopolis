@@ -244,7 +244,9 @@ impl NetworkGeometry {
     /// Section of a segment at a centerline direction, relative to `a → b`.
     pub fn section_at(&self, net: &RoadNetwork, cat: &RoadCatalog, seg: SegmentId, dir: Vec2) -> Section {
         let sg = &self.segs[&seg];
-        cat.section(net.segment(seg).preset, diagonality(dir), sg.content_f)
+        let empty = BTreeMap::new();
+        let zones = net.rules.segment(seg).map(|c| &c.zones).unwrap_or(&empty);
+        cat.section_with(net.segment(seg).preset, diagonality(dir), sg.content_f, zones)
     }
 
     fn build_node(&self, net: &RoadNetwork, cat: &RoadCatalog, nid: NodeId, elevation: f32) -> JunctionGeom {

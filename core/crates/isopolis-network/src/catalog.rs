@@ -2,6 +2,7 @@
 //! cross-section resolver. See `docs/09-road-system.md`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 /// Usable diagonal road width (m): a width-`n` road's diagonal staircase is
@@ -93,6 +94,10 @@ pub struct Strip {
     /// May be dropped when the zone is too narrow.
     #[serde(default)]
     pub optional: bool,
+    /// Narrower or different content to use when this strip doesn't fit
+    /// (tried before dropping an optional strip).
+    #[serde(default)]
+    pub fallback: Option<Box<Strip>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,10 +127,73 @@ pub struct RoadPreset {
     pub zones: Vec<Vec<Strip>>,
 }
 
+/// A named zone fill the player can choose for a zone of a given role.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZoneFill {
+    pub id: String,
+    pub name: String,
+    pub role: ZoneRole,
+    pub strips: Vec<Strip>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CatalogFile {
     bases: Vec<RoadBase>,
     presets: Vec<RoadPreset>,
+    #[serde(default)]
+    fills: Vec<ZoneFill>,
+    #[serde(default)]
+    props: Vec<PropDef>,
+    #[serde(default)]
+    prop_rules: Vec<PropRule>,
+}
+
+/// How a prop is drawn (the prototype maps these to simple meshes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PropModel {
+    StreetLamp,
+    /// Double-armed lamp for medians.
+    MedianLamp,
+    Tree,
+    Shrub,
+    Bollard,
+    Bench,
+    StopSign,
+    YieldSign,
+    /// Signal pole; mast arm when `arm` is set on the instance.
+    Signal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PropDef {
+    pub id: String,
+    pub name: String,
+    pub model: PropModel,
+    /// Seasonal or cosmetic variant names (instances pick one).
+    #[serde(default)]
+    pub variants: Vec<String>,
+    /// Players may place it by hand.
+    #[serde(default)]
+    pub placeable: bool,
+}
+
+/// Where a strip-placed prop sits across its strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Across {
+    /// Near the carriageway side of the strip.
+    Inner,
+    Center,
+    /// Near the far side of the strip.
+    Outer,
+}
+
+/// Procedural placement rule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PropRule {
+    /// Every `spacing` m along strips of `strip`, starting `start` m into the segment.
+    Along { prop: String, strip: StripKind, spacing: f32, start: f32, across: Across, margin: f32 },
+    /// At both curbs of every crosswalk.
+    CrosswalkEnds { prop: String },
 }
 
 pub type PresetId = u16;
@@ -137,6 +205,9 @@ pub const CURVE_RADII_CELLS: [f32; 5] = [3.0, 4.0, 6.0, 8.0, 12.0];
 pub struct RoadCatalog {
     pub bases: Vec<RoadBase>,
     pub presets: Vec<RoadPreset>,
+    pub fills: Vec<ZoneFill>,
+    pub props: Vec<PropDef>,
+    pub prop_rules: Vec<PropRule>,
     preset_base: Vec<usize>,
 }
 
@@ -184,7 +255,20 @@ impl RoadCatalog {
             }
             preset_base.push(bi);
         }
-        Ok(Self { bases: file.bases, presets: file.presets, preset_base })
+        for r in &file.prop_rules {
+            let (PropRule::Along { prop, .. } | PropRule::CrosswalkEnds { prop }) = r;
+            if !file.props.iter().any(|p| &p.id == prop) {
+                return Err(CatalogError::Invalid(format!("prop rule uses unknown prop {prop}")));
+            }
+        }
+        Ok(Self {
+            bases: file.bases,
+            presets: file.presets,
+            fills: file.fills,
+            props: file.props,
+            prop_rules: file.prop_rules,
+            preset_base,
+        })
     }
 
     /// The built-in base-game catalog.
@@ -210,12 +294,64 @@ impl RoadCatalog {
         &self.bases[self.preset_base[id as usize]]
     }
 
+    pub fn fill(&self, id: &str) -> Option<&ZoneFill> {
+        self.fills.iter().find(|f| f.id == id)
+    }
+
+    pub fn prop_id(&self, id: &str) -> Option<usize> {
+        self.props.iter().position(|p| p.id == id)
+    }
+
+    /// Zone slots of a base: (slot index, role, straight width).
+    pub fn zones_of(&self, preset: PresetId) -> Vec<(usize, ZoneRole, f32)> {
+        self.base_of(preset)
+            .straight
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match *s {
+                Slot::Zone { role, width } => Some((i, role, width)),
+                Slot::Lane { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Whether `fill` can go in zone `zone` (index among the base's zones) of `preset`:
+    /// same role, and its required strips fit the straight width.
+    pub fn fill_fits(&self, preset: PresetId, zone: usize, fill: &ZoneFill) -> bool {
+        let Some(&(_, role, width)) = self.zones_of(preset).get(zone) else { return false };
+        role == fill.role && min_fill_width(&fill.strips) <= width + 1e-3
+    }
+
+    /// Lanes of a preset's base in one direction.
+    pub fn lane_count(&self, preset: PresetId, dir: LaneDir) -> usize {
+        self.base_of(preset).straight.iter().filter(|s| matches!(s, Slot::Lane { dir: d, .. } if *d == dir)).count()
+    }
+
     /// Resolve the cross-section of a preset. `f` blends straight (0) to diagonal (1)
     /// slot widths; `content_f` chooses which optional strips survive (use the
     /// largest `f` along a segment so its strip structure stays constant).
     pub fn section(&self, preset: PresetId, f: f32, content_f: f32) -> Section {
+        self.section_with(preset, f, content_f, &BTreeMap::new())
+    }
+
+    /// Like [`section`](Self::section), with per-zone fill overrides (zone index → fill id).
+    /// Unknown or ill-fitting overrides fall back to the preset's own fill.
+    pub fn section_with(&self, preset: PresetId, f: f32, content_f: f32, overrides: &BTreeMap<u8, String>) -> Section {
         let base = self.base_of(preset);
-        let fills = &self.preset(preset).zones;
+        let fills: Vec<&Vec<Strip>> = self
+            .preset(preset)
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(z, own)| {
+                overrides
+                    .get(&(z as u8))
+                    .and_then(|id| self.fill(id))
+                    .filter(|fl| self.fill_fits(preset, z, fl))
+                    .map(|fl| &fl.strips)
+                    .unwrap_or(own)
+            })
+            .collect();
         let width_at = |i: usize, f: f32| {
             let (a, b) = (base.straight[i].width(), base.diagonal[i].width());
             a + (b - a) * f
@@ -232,7 +368,7 @@ impl RoadCatalog {
                     strips.push(SectionStrip { kind: SectionKind::Lane(dir), left: x, right: x - w });
                 }
                 Slot::Zone { role, .. } => {
-                    let fill = &fills[zone_i];
+                    let fill = fills[zone_i];
                     zone_i += 1;
                     let narrow_w = width_at(i, content_f);
                     let parts = resolve_fill(fill, narrow_w, w);
@@ -252,11 +388,34 @@ impl RoadCatalog {
     }
 }
 
+/// Narrowest a fill can get: its required strips after every fallback.
+fn min_fill_width(fill: &[Strip]) -> f32 {
+    fill.iter()
+        .filter(|s| !s.optional)
+        .map(|s| {
+            let mut x = s;
+            let mut w = x.width.unwrap_or(x.min_width);
+            while let Some(f) = &x.fallback {
+                x = f;
+                w = w.min(x.width.unwrap_or(x.min_width));
+            }
+            w
+        })
+        .sum()
+}
+
 /// Decide which strips survive at `narrow_w` and lay them out at width `w`.
+/// Too-wide strips are swapped for their fallbacks (last first), then
+/// optional strips are dropped (last first).
 fn resolve_fill(fill: &[Strip], narrow_w: f32, w: f32) -> Vec<(StripKind, f32)> {
-    let need = |s: &[&Strip]| s.iter().map(|x| x.width.unwrap_or(x.min_width)).sum::<f32>();
-    let mut kept: Vec<&Strip> = fill.iter().collect();
+    let need = |s: &[Strip]| s.iter().map(|x| x.width.unwrap_or(x.min_width)).sum::<f32>();
+    let mut kept: Vec<Strip> = fill.to_vec();
     while need(&kept) > narrow_w + 1e-3 {
+        if let Some(i) = kept.iter().rposition(|s| s.fallback.is_some()) {
+            let fb = *kept[i].fallback.take().expect("fallback");
+            kept[i] = fb;
+            continue;
+        }
         match kept.iter().rposition(|s| s.optional) {
             Some(i) => {
                 kept.remove(i);
@@ -372,6 +531,31 @@ mod tests {
         let has_parking = |s: &Section| s.strips.iter().any(|x| matches!(x.kind, SectionKind::Fill(StripKind::Parking, _)));
         assert!(has_parking(&c.section(p, 0.0, 0.0)));
         assert!(!has_parking(&c.section(p, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn fallbacks_and_fill_overrides() {
+        let c = RoadCatalog::builtin();
+        let kinds = |s: &Section| -> Vec<StripKind> {
+            s.strips.iter().filter_map(|x| if let SectionKind::Fill(k, _) = x.kind { Some(k) } else { None }).collect()
+        };
+        // Garden medians become narrow planters on diagonals.
+        let g = c.preset_id("garden_boulevard").unwrap();
+        assert!(kinds(&c.section(g, 0.0, 0.0)).contains(&StripKind::GardenMedian));
+        assert!(kinds(&c.section(g, 1.0, 1.0)).contains(&StripKind::Planting));
+        // Street trees become a planting strip.
+        let t = c.preset_id("street_trees").unwrap();
+        assert!(kinds(&c.section(t, 1.0, 1.0)).contains(&StripKind::Planting));
+        // Override the left edge of a street with parking + sidewalk.
+        let st = c.preset_id("street").unwrap();
+        let mut o = BTreeMap::new();
+        o.insert(0u8, "parking_sidewalk".to_string());
+        let sec = c.section_with(st, 0.0, 0.0, &o);
+        assert_eq!(kinds(&sec)[..2], [StripKind::Sidewalk, StripKind::Parking]);
+        // A median fill can't go in an edge zone; ignored.
+        o.insert(1u8, "garden_median".to_string());
+        assert!(!c.fill_fits(st, 1, c.fill("garden_median").unwrap()));
+        assert_eq!(kinds(&c.section_with(st, 0.0, 0.0, &o)).last(), Some(&StripKind::Sidewalk));
     }
 
     #[test]

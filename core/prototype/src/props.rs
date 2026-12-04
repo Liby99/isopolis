@@ -1,11 +1,12 @@
-//! Traffic-control props: stop signs, yield signs and signal heads spawned
-//! from each junction's resolved control. Signal lamps follow the live cycle.
-//! (Prototype stand-ins for the prop system of road milestone 3.)
+//! Road props from the world's prop list (`World::props`): lamps, trees,
+//! shrubs, bollards, benches, signs and signals, built from simple shapes per
+//! `PropModel`. Signal lamps follow the live cycle.
 
 use crate::{Sim, to_bevy};
 use bevy::prelude::*;
-use isopolis_sim::network::geometry::CURB_HEIGHT;
-use isopolis_sim::network::{LegControl, Light};
+use isopolis_sim::network::catalog::PropModel;
+use isopolis_sim::network::{Light, PropInstance};
+use std::f32::consts::FRAC_PI_2;
 
 pub struct PropsPlugin;
 
@@ -18,12 +19,20 @@ impl Plugin for PropsPlugin {
 #[derive(Resource)]
 struct PropAssets {
     cube: Handle<Mesh>,
+    cylinder: Handle<Mesh>,
     octagon: Handle<Mesh>,
     triangle: Handle<Mesh>,
+    sphere: Handle<Mesh>,
     pole: Handle<StandardMaterial>,
     red: Handle<StandardMaterial>,
     white: Handle<StandardMaterial>,
     housing: Handle<StandardMaterial>,
+    lamp_head: Handle<StandardMaterial>,
+    trunk: Handle<StandardMaterial>,
+    wood: Handle<StandardMaterial>,
+    shrub: Handle<StandardMaterial>,
+    /// Canopy per tree variant (round, tall, broad).
+    canopy: [Handle<StandardMaterial>; 3],
     /// (dim, lit) per light colour: red, amber, green.
     lamps: [(Handle<StandardMaterial>, Handle<StandardMaterial>); 3],
 }
@@ -41,7 +50,7 @@ struct Lamp {
 
 fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
     let flat = |mats: &mut Assets<StandardMaterial>, c: Color| {
-        mats.add(StandardMaterial { base_color: c, perceptual_roughness: 0.6, ..default() })
+        mats.add(StandardMaterial { base_color: c, perceptual_roughness: 0.7, ..default() })
     };
     let lamp = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| {
         let dim = mats.add(StandardMaterial { base_color: Color::from(c * 0.15), perceptual_roughness: 0.4, ..default() });
@@ -50,12 +59,27 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     };
     let assets = PropAssets {
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        cylinder: meshes.add(Cylinder::new(0.5, 1.0).mesh().resolution(10)),
         octagon: meshes.add(Cylinder::new(0.5, 1.0).mesh().resolution(8)),
         triangle: meshes.add(Cylinder::new(0.5, 1.0).mesh().resolution(3)),
+        sphere: meshes.add(Sphere::new(0.5).mesh().ico(2).unwrap()),
         pole: flat(&mut mats, Color::srgb(0.32, 0.33, 0.35)),
         red: flat(&mut mats, Color::srgb(0.78, 0.08, 0.08)),
         white: flat(&mut mats, Color::srgb(0.95, 0.95, 0.95)),
         housing: flat(&mut mats, Color::srgb(0.12, 0.13, 0.12)),
+        lamp_head: mats.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.95, 0.8),
+            emissive: LinearRgba::rgb(1.0, 0.85, 0.55) * 1.5,
+            ..default()
+        }),
+        trunk: flat(&mut mats, Color::srgb(0.36, 0.26, 0.18)),
+        wood: flat(&mut mats, Color::srgb(0.55, 0.38, 0.22)),
+        shrub: flat(&mut mats, Color::srgb(0.2, 0.38, 0.16)),
+        canopy: [
+            flat(&mut mats, Color::srgb(0.24, 0.48, 0.2)),
+            flat(&mut mats, Color::srgb(0.2, 0.4, 0.18)),
+            flat(&mut mats, Color::srgb(0.3, 0.52, 0.22)),
+        ],
         lamps: [
             lamp(&mut mats, LinearRgba::rgb(1.0, 0.08, 0.05)),
             lamp(&mut mats, LinearRgba::rgb(1.0, 0.6, 0.05)),
@@ -63,6 +87,73 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         ],
     };
     commands.insert_resource(assets);
+}
+
+/// Places the parts of one prop in its own frame (sim metres).
+struct Builder<'a, 'w, 's> {
+    commands: &'a mut Commands<'w, 's>,
+    assets: &'a PropAssets,
+    pos: Vec3,
+    /// Facing direction and its left (sim ground plane).
+    dir: Vec2,
+    side: Vec2,
+    /// Bevy rotation: local X across, Y up, Z along `dir`.
+    frame: Quat,
+}
+
+impl Builder<'_, '_, '_> {
+    /// World position `f` m forward, `s` m to the left and `h` m up.
+    fn at(&self, f: f32, s: f32, h: f32) -> Vec3 {
+        to_bevy((self.pos.truncate() + self.dir * f + self.side * s).extend(self.pos.z + h))
+    }
+
+    fn part(&mut self, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, at: Vec3, rot: Quat, scale: Vec3) -> Entity {
+        self.commands
+            .spawn((
+                Prop,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(mat.clone()),
+                Transform::from_translation(at).with_rotation(rot).with_scale(scale),
+            ))
+            .id()
+    }
+
+    /// Vertical pole of height `h` at (f, s).
+    fn pole(&mut self, f: f32, s: f32, h: f32, r: f32) {
+        let (m, mat) = (self.assets.cylinder.clone(), self.assets.pole.clone());
+        self.part(&m, &mat, self.at(f, s, h * 0.5), Quat::IDENTITY, Vec3::new(r, h, r));
+    }
+
+    /// Horizontal bar from (f0, s0) to (f1, s1) at height `h`.
+    fn bar(&mut self, (f0, s0): (f32, f32), (f1, s1): (f32, f32), h: f32) {
+        let (a, b) = (self.at(f0, s0, h), self.at(f1, s1, h));
+        let len = a.distance(b);
+        if len < 1e-3 {
+            return;
+        }
+        let rot = Quat::from_rotation_arc(Vec3::X, (b - a) / len);
+        let (m, mat) = (self.assets.cube.clone(), self.assets.pole.clone());
+        self.part(&m, &mat, (a + b) * 0.5, rot, Vec3::new(len, 0.12, 0.12));
+    }
+
+    /// A sign plate (thin prism of `mesh`) facing `dir`.
+    fn plate(&mut self, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, h: f32, size: f32, extra: Quat) {
+        let rot = self.frame * Quat::from_rotation_x(FRAC_PI_2) * extra;
+        self.part(mesh, mat, self.at(0.08, 0.0, h), rot, Vec3::new(size, 0.04, size));
+    }
+
+    /// A three-lamp signal head at (f, s, h) facing `dir`.
+    fn signal_head(&mut self, f: f32, s: f32, h: f32, lamp: Option<(u32, u8)>) {
+        let (cube, housing) = (self.assets.cube.clone(), self.assets.housing.clone());
+        self.part(&cube, &housing, self.at(f, s, h), self.frame, Vec3::new(0.45, 1.25, 0.35));
+        for (k, color) in [Light::Red, Light::Amber, Light::Green].into_iter().enumerate() {
+            let mat = self.assets.lamps[k].0.clone();
+            let e = self.part(&cube, &mat, self.at(f + 0.2, s, h + 0.38 - k as f32 * 0.38), self.frame, Vec3::splat(0.27));
+            if let Some((junction, leg)) = lamp {
+                self.commands.entity(e).insert(Lamp { junction, leg, color, lit: false });
+            }
+        }
+    }
 }
 
 fn rebuild_props(
@@ -78,102 +169,87 @@ fn rebuild_props(
     }
     *seen = Some(world.rev.network);
     props.iter().for_each(|e| commands.entity(e).despawn());
-    let geom = world.road_geometry();
+    let cat = world.catalog();
     let lanes = world.lanes();
-    for (ji, j) in lanes.junctions.iter().enumerate() {
-        let Some(jg) = geom.nodes.get(&j.node) else {
-            continue;
-        };
-        for (li, leg) in jg.legs.iter().enumerate() {
-            if leg.lanes_in == 0 {
-                continue;
+    for p in world.props() {
+        let dir = Vec2::from_angle(p.heading);
+        let fwd = to_bevy(dir.extend(0.0)).normalize();
+        let frame = Quat::from_mat3(&Mat3::from_cols(Vec3::Y.cross(fwd), Vec3::Y, fwd));
+        let mut b = Builder { commands: &mut commands, assets: &assets, pos: p.pos, dir, side: dir.perp(), frame };
+        build_one(&mut b, cat.props[p.prop as usize].model, p, lanes);
+    }
+}
+
+fn build_one(b: &mut Builder, model: PropModel, p: &PropInstance, lanes: &isopolis_sim::network::LaneGraph) {
+    let a = b.assets;
+    let (cube, sphere, cyl) = (a.cube.clone(), a.sphere.clone(), a.cylinder.clone());
+    match model {
+        PropModel::StreetLamp => {
+            // Pole at the back of the sidewalk, arm reaching over the curb lane.
+            b.pole(0.0, 0.0, 7.0, 0.16);
+            b.bar((0.0, 0.0), (1.6, 0.0), 6.9);
+            let head = a.lamp_head.clone();
+            b.part(&cube, &head, b.at(1.7, 0.0, 6.8), b.frame, Vec3::new(0.35, 0.12, 0.6));
+        }
+        PropModel::MedianLamp => {
+            // Double-armed pole: `dir` runs along the road, arms reach both ways.
+            b.pole(0.0, 0.0, 8.0, 0.18);
+            b.bar((0.0, -1.8), (0.0, 1.8), 7.9);
+            let head = a.lamp_head.clone();
+            for s in [-1.9, 1.9] {
+                b.part(&cube, &head, b.at(0.0, s, 7.8), b.frame, Vec3::new(0.6, 0.12, 0.35));
             }
-            // On the arriving driver's right, at the stop line.
-            let right = leg.dir.perp();
-            let base = jg.center.truncate() + leg.dir * (leg.lane_trim - 0.6) + right * (leg.paved.0 + 0.9);
-            let z = jg.center.z + CURB_HEIGHT;
-            let at = |p: Vec2, h: f32| to_bevy(p.extend(z + h));
-            // Local frame: X across, Y up, Z towards the arriving drivers.
-            let fwd = to_bevy(leg.dir.extend(0.0)).normalize();
-            let frame = Quat::from_mat3(&Mat3::from_cols(Vec3::Y.cross(fwd), Vec3::Y, fwd));
-            // Sign plates are thin cylinders: turn their axis to face the drivers.
-            let facing = frame * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-            let pole = |commands: &mut Commands, p: Vec2, h: f32| {
-                commands.spawn((
-                    Prop,
-                    Mesh3d(assets.cube.clone()),
-                    MeshMaterial3d(assets.pole.clone()),
-                    Transform::from_translation(at(p, h * 0.5)).with_scale(Vec3::new(0.12, h, 0.12)),
-                ));
-            };
-            match leg.control {
-                LegControl::Stop => {
-                    pole(&mut commands, base, 2.3);
-                    commands.spawn((
-                        Prop,
-                        Mesh3d(assets.octagon.clone()),
-                        MeshMaterial3d(assets.red.clone()),
-                        Transform::from_translation(at(base + leg.dir * 0.08, 2.4))
-                            .with_rotation(facing)
-                            .with_scale(Vec3::new(0.9, 0.04, 0.9)),
-                    ));
-                }
-                LegControl::Yield => {
-                    pole(&mut commands, base, 2.0);
-                    // Point-down triangle: turn the prism's corner to the bottom.
-                    let rot = facing * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-                    commands.spawn((
-                        Prop,
-                        Mesh3d(assets.triangle.clone()),
-                        MeshMaterial3d(assets.white.clone()),
-                        Transform::from_translation(at(base + leg.dir * 0.08, 2.35))
-                            .with_rotation(rot)
-                            .with_scale(Vec3::new(1.0, 0.04, 1.0)),
-                    ));
-                }
-                LegControl::Signal => {
-                    pole(&mut commands, base, 5.6);
-                    // Mast arm over the arriving lanes.
-                    let reach = (leg.paved.0 * 0.7).max(2.0);
-                    let mid = base - right * (reach * 0.5);
-                    let arm_dir = to_bevy((-right).extend(0.0)).normalize();
-                    commands.spawn((
-                        Prop,
-                        Mesh3d(assets.cube.clone()),
-                        MeshMaterial3d(assets.pole.clone()),
-                        Transform::from_translation(at(mid, 5.5))
-                            .with_rotation(Quat::from_rotation_arc(Vec3::X, arm_dir))
-                            .with_scale(Vec3::new(reach, 0.12, 0.12)),
-                    ));
-                    let mut heads = vec![(base - right * reach, 4.6), (base + leg.dir * 0.2, 3.0)];
-                    // Far-side head across the junction, on the drivers' right, facing them.
-                    if let Some(o) = jg.legs.iter().find(|o| o.dir.dot(leg.dir) < -0.9) {
-                        let far = jg.center.truncate() + o.dir * (o.trim + 1.2) + right * (o.paved.1 + 0.9);
-                        pole(&mut commands, far, 3.4);
-                        heads.push((far + leg.dir * 0.2, 3.4));
-                    }
-                    for (head, h) in heads {
-                        commands.spawn((
-                            Prop,
-                            Mesh3d(assets.cube.clone()),
-                            MeshMaterial3d(assets.housing.clone()),
-                            Transform::from_translation(at(head, h)).with_rotation(frame).with_scale(Vec3::new(0.45, 1.25, 0.35)),
-                        ));
-                        for (k, color) in [Light::Red, Light::Amber, Light::Green].into_iter().enumerate() {
-                            let p = head + leg.dir * 0.2;
-                            commands.spawn((
-                                Prop,
-                                Lamp { junction: ji as u32, leg: li as u8, color, lit: false },
-                                Mesh3d(assets.cube.clone()),
-                                MeshMaterial3d(assets.lamps[k].0.clone()),
-                                Transform::from_translation(at(p, h + 0.38 - k as f32 * 0.38))
-                                    .with_rotation(frame)
-                                    .with_scale(Vec3::splat(0.27)),
-                            ));
-                        }
-                    }
-                }
-                LegControl::Priority => {}
+        }
+        PropModel::Tree => {
+            let canopy = a.canopy[(p.variant as usize).min(2)].clone();
+            let trunk = a.trunk.clone();
+            b.part(&cyl, &trunk, b.at(0.0, 0.0, 1.4), Quat::IDENTITY, Vec3::new(0.3, 2.8, 0.3));
+            // Cosmetic variants: round, tall and narrow, broad and low.
+            let (w, h, z) = [(3.4, 3.9, 3.9), (2.5, 4.6, 4.3), (4.0, 3.0, 3.6)][(p.variant as usize).min(2)];
+            b.part(&sphere, &canopy, b.at(0.0, 0.0, z), Quat::IDENTITY, Vec3::new(w, h, w));
+        }
+        PropModel::Shrub => {
+            let m = a.shrub.clone();
+            b.part(&sphere, &m, b.at(0.0, 0.0, 0.4), Quat::IDENTITY, Vec3::new(1.2, 0.9, 1.2));
+        }
+        PropModel::Bollard => {
+            let m = a.pole.clone();
+            b.part(&cyl, &m, b.at(0.0, 0.0, 0.45), Quat::IDENTITY, Vec3::new(0.22, 0.9, 0.22));
+        }
+        PropModel::Bench => {
+            let wood = a.wood.clone();
+            let pole = a.pole.clone();
+            b.part(&cube, &wood, b.at(0.0, 0.0, 0.45), b.frame, Vec3::new(1.7, 0.08, 0.5));
+            b.part(&cube, &wood, b.at(-0.23, 0.0, 0.8), b.frame, Vec3::new(1.7, 0.4, 0.06));
+            for s in [-0.7, 0.7] {
+                b.part(&cube, &pole, b.at(0.0, s, 0.22), b.frame, Vec3::new(0.08, 0.45, 0.45));
+            }
+        }
+        PropModel::StopSign => {
+            b.pole(0.0, 0.0, 2.3, 0.12);
+            let (m, mat) = (a.octagon.clone(), a.red.clone());
+            b.plate(&m, &mat, 2.4, 0.9, Quat::IDENTITY);
+        }
+        PropModel::YieldSign => {
+            b.pole(0.0, 0.0, 2.0, 0.12);
+            // Point-down triangle: turn the prism's corner to the bottom.
+            let (m, mat) = (a.triangle.clone(), a.white.clone());
+            b.plate(&m, &mat, 2.35, 1.0, Quat::from_rotation_y(FRAC_PI_2));
+        }
+        PropModel::Signal => {
+            let lamp = p.signal.and_then(|(node, leg)| {
+                let j = lanes.junctions.iter().position(|j| j.node == node)?;
+                Some((j as u32, leg))
+            });
+            if p.arm > 0.0 {
+                // Near-side pole with a mast arm over the arriving lanes (to the drivers' left).
+                b.pole(0.0, 0.0, 5.6, 0.16);
+                b.bar((0.0, 0.0), (0.0, -p.arm), 5.5);
+                b.signal_head(0.0, -p.arm, 4.6, lamp);
+                b.signal_head(0.2, 0.0, 3.0, lamp);
+            } else {
+                b.pole(0.0, 0.0, 3.4, 0.14);
+                b.signal_head(0.2, 0.0, 3.4, lamp);
             }
         }
     }

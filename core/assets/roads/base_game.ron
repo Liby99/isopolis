@@ -4,8 +4,12 @@
 // straight and diagonal cross-sections (same structure, different widths).
 // Slots run left → right looking along the segment. A preset fills each
 // Zone slot with strips (edge zones: inner → outer; medians: left → right).
-// Strips with `width: None` share the remaining space; `optional` strips are
-// dropped when a zone is too narrow (typically on diagonals).
+// Strips with `width: None` share the remaining space. When a zone is too
+// narrow (typically on diagonals) strips are first swapped for their
+// `fallback`, then `optional` strips are dropped.
+//
+// `fills` are the zone contents a player can pick per segment zone; `props`
+// and `prop_rules` place decorative props procedurally.
 (
     bases: [
         (
@@ -80,7 +84,7 @@
         (id: "street", name: "Street", base: "street",
          zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
         (id: "street_trees", name: "Tree-lined street", base: "street",
-         zones: [[(kind: Trees, width: Some(1.2), optional: true), (kind: Sidewalk, min_width: 1.5)], [(kind: Trees, width: Some(1.2), optional: true), (kind: Sidewalk, min_width: 1.5)]]),
+         zones: [[(kind: Trees, width: Some(1.2), optional: true, fallback: Some((kind: Planting, width: Some(0.6), optional: true))), (kind: Sidewalk, min_width: 1.5)], [(kind: Trees, width: Some(1.2), optional: true, fallback: Some((kind: Planting, width: Some(0.6), optional: true))), (kind: Sidewalk, min_width: 1.5)]]),
         (id: "one_way", name: "One-way street", base: "one_way",
          zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
         (id: "avenue_narrow", name: "Narrow avenue", base: "avenue_narrow",
@@ -92,7 +96,7 @@
             [(kind: Planting, width: Some(1.5), optional: true), (kind: Sidewalk, min_width: 2.0)],
          ]),
         (id: "garden_boulevard", name: "Garden boulevard (trees)", base: "avenue",
-         zones: [[(kind: Sidewalk)], [(kind: GardenMedian)], [(kind: Sidewalk)]]),
+         zones: [[(kind: Sidewalk)], [(kind: GardenMedian, min_width: 3.0, fallback: Some((kind: Planting)))], [(kind: Sidewalk)]]),
         (id: "bike_avenue", name: "Avenue with bike lanes", base: "avenue",
          zones: [
             [(kind: BikeLane, width: Some(1.8)), (kind: Sidewalk, min_width: 2.0)],
@@ -115,5 +119,42 @@
          zones: [[(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 1.5)], [(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 1.5)]]),
         (id: "one_way_wide_6", name: "Wide one-way (6 lanes)", base: "one_way_wide_6",
          zones: [[(kind: Sidewalk)], [(kind: Sidewalk)]]),
+    ],
+    fills: [
+        (id: "sidewalk", name: "Sidewalk", role: Edge, strips: [(kind: Sidewalk)]),
+        (id: "trees_sidewalk", name: "Trees and sidewalk", role: Edge,
+         strips: [(kind: Trees, width: Some(1.2), optional: true, fallback: Some((kind: Planting, width: Some(0.6), optional: true))), (kind: Sidewalk, min_width: 1.5)]),
+        (id: "planting_sidewalk", name: "Planting strip and sidewalk", role: Edge,
+         strips: [(kind: Planting, width: Some(1.5), optional: true), (kind: Sidewalk, min_width: 1.5)]),
+        (id: "bike_sidewalk", name: "Bike lane and sidewalk", role: Edge,
+         strips: [(kind: BikeLane, width: Some(1.8)), (kind: Sidewalk, min_width: 1.5)]),
+        (id: "parking_sidewalk", name: "Parking and sidewalk", role: Edge,
+         strips: [(kind: Parking, width: Some(2.4), optional: true), (kind: Sidewalk, min_width: 1.5)]),
+        (id: "verge", name: "Grass verge", role: Edge, strips: [(kind: Verge)]),
+        (id: "shoulder", name: "Shoulder", role: Edge, strips: [(kind: Shoulder, width: Some(1.0)), (kind: Verge)]),
+        (id: "raised_median", name: "Raised median with lamps", role: Median, strips: [(kind: RaisedMedian)]),
+        (id: "garden_median", name: "Garden median with trees", role: Median,
+         strips: [(kind: GardenMedian, min_width: 3.0, fallback: Some((kind: Planting)))]),
+        (id: "tram_median", name: "Tram tracks", role: Median, strips: [(kind: TramTracks)]),
+        (id: "bricks", name: "Brick median", role: Median, strips: [(kind: Bricks)]),
+    ],
+    props: [
+        (id: "street_lamp", name: "Street lamp", model: StreetLamp, placeable: true),
+        (id: "median_lamp", name: "Median lamp", model: MedianLamp),
+        (id: "tree", name: "Street tree", model: Tree, variants: ["round", "tall", "broad"], placeable: true),
+        (id: "shrub", name: "Shrub", model: Shrub, placeable: true),
+        (id: "bollard", name: "Bollard", model: Bollard, placeable: true),
+        (id: "bench", name: "Bench", model: Bench, placeable: true),
+        (id: "stop_sign", name: "Stop sign", model: StopSign),
+        (id: "yield_sign", name: "Yield sign", model: YieldSign),
+        (id: "signal", name: "Traffic signal", model: Signal),
+    ],
+    prop_rules: [
+        Along(prop: "street_lamp", strip: Sidewalk, spacing: 32.0, start: 12.0, across: Inner, margin: 0.4),
+        Along(prop: "median_lamp", strip: RaisedMedian, spacing: 32.0, start: 20.0, across: Center, margin: 0.0),
+        Along(prop: "tree", strip: Trees, spacing: 9.0, start: 4.5, across: Center, margin: 0.0),
+        Along(prop: "tree", strip: GardenMedian, spacing: 10.0, start: 5.0, across: Center, margin: 0.0),
+        Along(prop: "shrub", strip: Planting, spacing: 4.0, start: 2.0, across: Center, margin: 0.0),
+        CrosswalkEnds(prop: "bollard"),
     ],
 )

@@ -30,7 +30,9 @@ cargo test --workspace
 | `3` `4` `5` `6` | Zone residential / commercial / office / industrial (drag) |
 | `7` / `8` | De-zone / bulldoze (drag) |
 | `9` / `0` | Raise / lower terrain (hold) |
-| `J` | Junction rules: click cycles control (default → uncontrolled → yield → stop → all-way stop → signals), `Shift`+click cycles the arrows of the lane under the cursor, `Alt`+click toggles the crosswalk, `Backspace` resets |
+| `J` | Junction rules: click cycles control (default → uncontrolled → yield → stop → all-way stop → signals), `Shift`+click cycles the arrows of the lane under the cursor, `Alt`+click toggles the crosswalk, `Cmd`+click cycles the leg's priority-road setting, `T` cycles turn bans on the leg, `Backspace` resets |
+| `K` | Road settings: click cycles the speed limit, `Shift`+click cycles the lane restriction (bus only, no trucks) of the lane under the cursor, `Alt`+click cycles the contents of the zone under the cursor (sidewalk, trees, verge, median type, …), `Backspace` resets |
+| `P` | Props (press again to cycle): click places, `R` rotates, `Backspace` removes props near the cursor (generated ones stay hidden) |
 | `Esc` | Inspect tool (click a cell) |
 | `Q` / `E` | Rotate between the four view angles |
 | `WASD`, arrows, right-drag | Pan |
@@ -44,4 +46,5 @@ cargo test --workspace
 - Road edits rebuild the whole lane graph; vehicles are carried over by lane key (re-routed if their path changed).
 - Buildings are placeholder boxes; lit sprites, lots and parking come in Phase 1–2 (see `docs/08-roadmap.md`).
 - Only cars are simulated; bike, tram and pedestrian lanes exist in the lane graph but nobody uses them yet.
-- Stop signs and signal heads are simple stand-ins; trees, lamps and other props come with road milestone 3.
+- Props are built from simple shapes; real models come with the art pipeline.
+- Bus-only and no-truck lanes are stored and shown in the lane graph, but there are no buses yet.

@@ -206,6 +206,16 @@ pub struct SegmentConfig {
     /// Keyed by (forward, lane index from the curb).
     #[serde(default)]
     pub restrictions: BTreeMap<(bool, u8), LaneRestriction>,
+    /// Zone contents: zone index (in the base's slot order, left → right
+    /// looking from `a` to `b`) → fill id from the catalog.
+    #[serde(default)]
+    pub zones: BTreeMap<u8, String>,
+}
+
+impl SegmentConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == SegmentConfig::default()
+    }
 }
 
 /// All traffic configuration overrides of a network.
@@ -241,6 +251,16 @@ impl TrafficRules {
 
     pub fn segment(&self, s: SegmentId) -> Option<&SegmentConfig> {
         self.segments.get(&s)
+    }
+
+    /// Edit a segment's config; an empty config is dropped afterwards.
+    pub fn edit_segment<R>(&mut self, s: SegmentId, f: impl FnOnce(&mut SegmentConfig) -> R) -> R {
+        let cfg = self.segments.entry(s).or_default();
+        let r = f(cfg);
+        if cfg.is_empty() {
+            self.segments.remove(&s);
+        }
+        r
     }
 
     pub(crate) fn forget_node(&mut self, n: NodeId) {
@@ -413,6 +433,55 @@ pub fn resolve_control(legs: &[LegInfo], cfg: Option<&JunctionConfig>) -> Resolv
         SignalProgram { phases, timing: cfg.and_then(|c| c.signal).unwrap_or_default() }
     });
     ResolvedControl { control, legs: leg_ctl, signal }
+}
+
+/// Drop overrides that no longer apply to the network as built (after an
+/// upgrade changed a segment's preset): zone fills that no longer fit, lane
+/// restrictions and arrows for lanes that are gone, and legs that no longer
+/// exist. Returns a human-readable notice per dropped override.
+pub fn prune_overrides(
+    net: &mut crate::network::RoadNetwork,
+    cat: &crate::catalog::RoadCatalog,
+    geom: &crate::geometry::NetworkGeometry,
+) -> Vec<String> {
+    use crate::catalog::LaneDir;
+    let mut notices = vec![];
+    let presets: BTreeMap<SegmentId, crate::catalog::PresetId> = net.segments.iter().map(|(id, s)| (*id, s.preset)).collect();
+    let rules = &mut net.rules;
+    rules.segments.retain(|sid, cfg| {
+        let Some(&pid) = presets.get(sid) else { return false };
+        let name = &cat.preset(pid).name;
+        cfg.zones.retain(|&z, fill| {
+            let ok = cat.fill(fill).is_some_and(|f| cat.fill_fits(pid, z as usize, f));
+            if !ok {
+                notices.push(format!("{name}: zone {z} can't hold \"{fill}\" any more; using the road's own"));
+            }
+            ok
+        });
+        cfg.restrictions.retain(|&(fwd, lane), r| {
+            let n = cat.lane_count(pid, if fwd { LaneDir::Forward } else { LaneDir::Backward });
+            let ok = (lane as usize) < n;
+            if !ok {
+                notices.push(format!("{name}: lane {lane} is gone; dropped its {r:?} restriction"));
+            }
+            ok
+        });
+        !cfg.is_empty()
+    });
+    rules.junctions.retain(|nid, jc| {
+        let Some(jg) = geom.nodes.get(nid) else { return false };
+        jc.legs.retain(|&d, lc| {
+            let Some(leg) = jg.legs.iter().find(|l| l.dir8.index() == d) else { return false };
+            let before = lc.lane_arrows.len();
+            lc.lane_arrows.retain(|&lane, _| (lane as usize) < leg.lanes_in);
+            if lc.lane_arrows.len() != before {
+                notices.push(format!("junction: lane arrows for {} removed lane(s) dropped", before - lc.lane_arrows.len()));
+            }
+            !lc.is_empty()
+        });
+        !jc.is_empty()
+    });
+    notices
 }
 
 #[cfg(test)]

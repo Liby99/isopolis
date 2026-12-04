@@ -241,7 +241,7 @@ pub fn rasterize_band(points: &[(Vec2, f32)]) -> Vec<Cell> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RoadNetwork {
     nodes: BTreeMap<NodeId, Node>,
-    segments: BTreeMap<SegmentId, Segment>,
+    pub(crate) segments: BTreeMap<SegmentId, Segment>,
     by_pos: BTreeMap<HalfPos, NodeId>,
     adj: BTreeMap<NodeId, Vec<SegmentId>>,
     next_node: NodeId,
@@ -249,6 +249,12 @@ pub struct RoadNetwork {
     /// Traffic configuration overrides.
     #[serde(default)]
     pub rules: TrafficRules,
+    /// Props placed by hand.
+    #[serde(default)]
+    pub manual_props: Vec<crate::props::ManualProp>,
+    /// Positions of generated props the player removed.
+    #[serde(default)]
+    pub hidden_props: Vec<Vec2>,
 }
 
 impl RoadNetwork {
@@ -799,6 +805,16 @@ impl RoadNetwork {
             }
         }
         self.rules.hash_into(h);
+        for m in &self.manual_props {
+            h.write(m.prop.as_bytes());
+            h.f32(m.pos.x);
+            h.f32(m.pos.y);
+            h.f32(m.heading);
+        }
+        for p in &self.hidden_props {
+            h.f32(p.x);
+            h.f32(p.y);
+        }
     }
 }
 

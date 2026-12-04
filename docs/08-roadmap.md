@@ -20,6 +20,11 @@
     signals in the traffic sim; lane changes; vehicles kept across road edits.
     Still open: rebuilding only the edited part of the network (today: full rebuild, vehicles
     carried over by lane key), simulating bikes, trams and pedestrians, pedestrian conflicts at crosswalks.
+  - Milestone 3 (zones and props) — done: zone contents with fallbacks and per-segment overrides; prop
+    catalog with procedural placement (lamps, trees, shrubs, bollards, signs, signals) and manual
+    placement/removal; same-width upgrades keep the overrides that still fit and report the rest;
+    commands and prototype tools for speed limits, lane restrictions, zone contents, priority roads and
+    turn bans. Not planned for now: widening roads from 1 to 2 cells.
 - **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
 - Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
 - Shadow proxies; depth of field.
