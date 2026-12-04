@@ -1,0 +1,17 @@
+[package]
+name = "isopolis-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+isopolis-geom = { workspace = true }
+isopolis-network = { workspace = true }
+isopolis-traffic = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ron = { workspace = true }

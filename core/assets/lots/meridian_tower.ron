@@ -1,0 +1,76 @@
+// Example lot spec: a 3×3-cell office tower with a surface parking strip.
+// Lot-local meters: origin at the south-west corner, x east, y north, z up.
+(
+    id: "example.meridian_tower",
+    name: "Meridian Tower",
+    tags: ["office", "contemporary", "landmark-candidate"],
+    footprint: (cells: (3, 3), frontage: [South, East]),
+    class: Office(density: 3),
+    stats: (
+        jobs: 1800,
+        power_mw: 2.4,
+        water_m3_day: 90.0,
+        build_cost: 420000,
+        land_value_effect: 0.15,
+    ),
+    building: (
+        massing: [
+            // Podium with retail.
+            (rect: (4.0, 4.0, 44.0, 30.0), base_z: 0.0, height: 12.0),
+            // Tower shaft.
+            (rect: (12.0, 8.0, 36.0, 28.0), base_z: 12.0, height: 150.0),
+            // Setback top.
+            (rect: (16.0, 11.0, 32.0, 25.0), base_z: 162.0, height: 14.0),
+        ],
+        crown: Some("stepped glass crown with a lit spire"),
+        facade: (
+            style: "glass curtain wall with vertical fins",
+            materials: ["blue-grey glass", "brushed aluminium", "granite base"],
+            floor_height: 3.8,
+            bay_width: 1.6,
+        ),
+    ),
+    ground: (
+        parking: [
+            (pos: (4.0, 40.0, 0.0), heading: 270.0, kind: Accessible),
+            (pos: (6.7, 40.0, 0.0), heading: 270.0, kind: Ev),
+            (pos: (9.4, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (12.1, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (14.8, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (17.5, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (20.2, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (22.9, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (25.6, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (28.3, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (31.0, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (33.7, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (36.4, 40.0, 0.0), heading: 270.0, kind: Car),
+            (pos: (39.1, 40.0, 0.0), heading: 270.0, kind: Car),
+        ],
+        driveways: [
+            (side: East, offset: 40.0, entry: true, exit: true),
+        ],
+        entrances: [
+            (pos: (24.0, 4.0, 0.0), kind: Pedestrian),
+            (pos: (44.0, 18.0, 0.0), kind: Pedestrian),
+            (pos: (40.0, 34.0, 0.0), kind: Loading),
+        ],
+        walkable: [
+            [(0.0, 0.0), (48.0, 0.0), (48.0, 4.0), (0.0, 4.0)],
+            [(44.0, 0.0), (48.0, 0.0), (48.0, 34.0), (44.0, 34.0)],
+        ],
+    ),
+    animated: [
+        (id: "garage_gate", kind: "barrier_arm", states: ["closed", "open"], trigger: "vehicle_enter"),
+        (id: "lobby_doors", kind: "revolving_door", states: ["idle", "spinning"], trigger: "pedestrian_enter"),
+    ],
+    lighting: (
+        occupancy: Office,
+        window_count: 3120,
+        emissive_signs: ["crown_spire", "lobby_sign"],
+    ),
+    upgrades: [
+        (tier: 2, name: "Rooftop observation deck", cost: 60000,
+         stats_delta: (jobs: 40, power_mw: 0.2, water_m3_day: 4.0, build_cost: 0, land_value_effect: 0.05)),
+    ],
+)

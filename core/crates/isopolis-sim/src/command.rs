@@ -1,0 +1,59 @@
+//! The command layer: every state change goes through a [`Command`].
+
+use crate::zoning::Zone;
+use isopolis_geom::{Cell, CellRect};
+use isopolis_network::{NetworkError, RoadKind};
+use serde::{Deserialize, Serialize};
+
+/// A typed, validated, serializable player/AI action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Command {
+    /// Build an octilinear road from `from` to `to`.
+    BuildRoad { from: Cell, to: Cell, kind: RoadKind },
+    /// Remove roads, buildings and zoning in a rectangle.
+    Bulldoze { rect: CellRect },
+    /// Zone a rectangle (road cells are skipped). `Zone::None` de-zones.
+    Zone { rect: CellRect, zone: Zone },
+    /// Raise (`delta > 0`) or lower terrain around `center`; `radius` in cells.
+    Terraform { center: Cell, radius: f32, delta: f32 },
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CommandError {
+    #[error(transparent)]
+    Network(#[from] NetworkError),
+    #[error("cell {0:?} is outside the map")]
+    OutOfBounds(Cell),
+    #[error("cell {0:?} is under water")]
+    Underwater(Cell),
+    #[error("terrain too steep at {0:?}")]
+    TooSteep(Cell),
+    #[error("not enough funds: need {need}, have {have}")]
+    InsufficientFunds { need: i64, have: i64 },
+    #[error("nothing to do")]
+    NoEffect,
+    #[error("invalid parameter: {0}")]
+    Invalid(&'static str),
+}
+
+/// What a successfully applied command did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub cost: i64,
+    pub cells_changed: u32,
+}
+
+/// Report from previewing a plan on a forked world.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReport {
+    pub cost: i64,
+    pub ticks: u64,
+    pub funds_after: i64,
+    pub population_before: u32,
+    pub population_after: u32,
+    pub jobs_before: u32,
+    pub jobs_after: u32,
+    pub vehicles_after: u32,
+    pub trips_completed: u64,
+    pub trips_stuck: u64,
+}

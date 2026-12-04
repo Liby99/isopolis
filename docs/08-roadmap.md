@@ -1,0 +1,45 @@
+# 08 — Roadmap
+
+## Phase 0 — Prototype foundations ✅ (this commit)
+- Cargo workspace with engine-agnostic sim crates and a Bevy prototype.
+- Grid, terrain heightmap, 8-direction road graph, octilinear placement, derived lane graph with Bezier connectors.
+- IDM traffic with intersection reservation, A* routing, home → job trips.
+- Zoning (R/C/I/O) with simple growth into placeholder buildings.
+- Command layer with validation, plans, previews (world fork), undo, and a deterministic state hash.
+- Lot spec format with an example.
+- Prototype: isometric camera (4 angles, zoom), terrain/road/vehicle/building rendering, day/night, tools (road, zone, bulldoze, terraform).
+
+## Phase 1 — Technical spike (de-risk)
+- **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
+- Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
+- Shadow proxies; depth of field.
+- Road network: multiple kinds (street/avenue/one-way/highway), elevated & underground levels, proper intersection meshes.
+- Traffic: signals, multi-lane, lane changes; 50k-vehicle stress test.
+- Chunked terrain + GPU height texture + terraform compute.
+- Save/load (persistent state; derived state rebuilt).
+
+## Phase 2 — First playable
+- Demand/economy model, budgets, taxes.
+- Utilities: power and water graphs; sewage, garbage.
+- Services with GPU coverage fields.
+- Lots with procedural ground (parking spots, driveways) and parked cars.
+- Pedestrians on walkable areas.
+- UI for tools, overlays, data views.
+
+## Phase 3 — Breadth
+- Transit (bus, taxi, trolley, subway, rail), ports and boats, airports.
+- Specialized industry and resources; rural zoning.
+- Seasons (snow field, foliage), weather.
+- Upgrades / customization tiers.
+- Mesoscopic traffic LOD, hierarchical routing.
+
+## Phase 4 — AI content & mods
+- `isopolis-gen`: lot generation pipeline (spec → ground → massing/facades → image-to-3D details → bake → validate → package).
+- District planner (LLM program → generators → preview → approval).
+- In-game assistant panel.
+- Mod loader, WASM host API, hot reload, asset pack tooling.
+
+## Phase 5 — Region & polish
+- Regions of linked maps, neighbour trade.
+- Voxel lighting, performance at 2048² maps.
+- Audio, onboarding, balance.

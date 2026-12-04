@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/isopolis-geom",
+    "crates/isopolis-network",
+    "crates/isopolis-traffic",
+    "crates/isopolis-sim",
+    "crates/isopolis-assets",
+    "prototype",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+isopolis-geom = { path = "crates/isopolis-geom" }
+isopolis-network = { path = "crates/isopolis-network" }
+isopolis-traffic = { path = "crates/isopolis-traffic" }
+isopolis-sim = { path = "crates/isopolis-sim" }
+glam = { version = "0.33", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+thiserror = "2"
+bevy = "0.20.1"
+
+# Fast iteration: optimize dependencies (Bevy, glam) even in dev builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
