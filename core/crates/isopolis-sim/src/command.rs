@@ -1,8 +1,8 @@
 //! The command layer: every state change goes through a [`Command`].
 
 use crate::zoning::Zone;
-use isopolis_geom::{Cell, CellRect};
-use isopolis_network::{HalfPos, NetworkError, Piece};
+use isopolis_geom::{Cell, CellRect, Dir8};
+use isopolis_network::{Arrows, HalfPos, JunctionControl, NetworkError, Piece};
 use serde::{Deserialize, Serialize};
 
 /// A typed, validated, serializable player/AI action.
@@ -19,6 +19,16 @@ pub enum Command {
     Zone { rect: CellRect, zone: Zone },
     /// Raise (`delta > 0`) or lower terrain around `center`; `radius` in cells.
     Terraform { center: Cell, radius: f32, delta: f32 },
+    /// Traffic configuration of the junction at `node`. `None` restores the default.
+    SetJunctionControl { node: HalfPos, control: Option<JunctionControl> },
+    /// Crosswalk on the junction leg leaving `node` in direction `leg`.
+    SetCrosswalk { node: HalfPos, leg: Dir8, on: Option<bool> },
+    /// Arrows of one arriving lane (`lane` counts from the curb) on a junction leg.
+    SetLaneArrows { node: HalfPos, leg: Dir8, lane: u8, arrows: Option<Arrows> },
+    /// Whether a leg belongs to the priority road (for yield and stop control).
+    SetLegPriority { node: HalfPos, leg: Dir8, priority: Option<bool> },
+    /// Movements banned from a leg (turn restrictions); 0 clears them.
+    SetTurnRestrictions { node: HalfPos, leg: Dir8, banned: Arrows },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]

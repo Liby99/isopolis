@@ -30,6 +30,7 @@ cargo test --workspace
 | `3` `4` `5` `6` | Zone residential / commercial / office / industrial (drag) |
 | `7` / `8` | De-zone / bulldoze (drag) |
 | `9` / `0` | Raise / lower terrain (hold) |
+| `J` | Junction rules: click cycles control (default → uncontrolled → yield → stop → all-way stop → signals), `Shift`+click cycles the arrows of the lane under the cursor, `Alt`+click toggles the crosswalk, `Backspace` resets |
 | `Esc` | Inspect tool (click a cell) |
 | `Q` / `E` | Rotate between the four view angles |
 | `WASD`, arrows, right-drag | Pan |
@@ -40,7 +41,7 @@ cargo test --workspace
 
 ## Known prototype limits
 
-- Any road edit clears all vehicles: the lane graph is rebuilt and lane ids change.
+- Road edits rebuild the whole lane graph; vehicles are carried over by lane key (re-routed if their path changed).
 - Buildings are placeholder boxes; lit sprites, lots and parking come in Phase 1–2 (see `docs/08-roadmap.md`).
-- Vehicles keep their lane (no lane changes yet); no signals or turn rules yet (road milestone 2).
-- Road presets have no props yet (trees, lamps, signs come with road milestone 3).
+- Only cars are simulated; bike, tram and pedestrian lanes exist in the lane graph but nobody uses them yet.
+- Stop signs and signal heads are simple stand-ins; trees, lamps and other props come with road milestone 3.

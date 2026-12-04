@@ -1,11 +1,12 @@
 //! Derived road geometry: segment trims, junction shapes, footprints,
 //! render meshes and terrain grading targets.
 
+use crate::NetworkError;
 use crate::catalog::{CenterLine, LaneDir, RoadCatalog, Section, SectionKind, StripKind, Surface, ZoneRole};
 use crate::network::{CenterPoint, NodeId, RoadNetwork, SegmentId, Shape, diagonality};
-use crate::NetworkError;
+use crate::rules::{self, Arrows, LegControl, LegInfo, ResolvedControl, UTURN};
 use glam::{Vec2, Vec3};
-use isopolis_geom::{CELL, Cell};
+use isopolis_geom::{CELL, Cell, Dir8};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Height of raised strips (sidewalks, medians) above the carriageway.
@@ -40,6 +41,18 @@ pub struct Leg {
     pub crosswalk: bool,
     /// Corner fill material on each side (looking away from the node).
     pub side_fill: (Option<StripKind>, Option<StripKind>),
+    /// Lattice direction away from the node (configuration key).
+    pub dir8: Dir8,
+    /// Car lanes arriving at / leaving the node.
+    pub lanes_in: usize,
+    pub lanes_out: usize,
+    /// Movements this leg may make (after turn restrictions).
+    pub available: Arrows,
+    /// Resolved arrows per arriving lane (index 0 = curb).
+    pub arrows: Vec<Arrows>,
+    /// Whether the arrows differ from the defaults (painted even on one-lane approaches).
+    pub arrows_custom: bool,
+    pub control: LegControl,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +66,8 @@ pub struct JunctionGeom {
     /// Corner fills: (material, inner curve, outer curve) sampled with equal counts.
     pub corners: Vec<(StripKind, Vec<Vec3>, Vec<Vec3>)>,
     pub footprint: Vec<Cell>,
+    /// Junction control resolved from defaults and configuration.
+    pub control: ResolvedControl,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +260,8 @@ impl NetworkGeometry {
                 if sec.has_sidewalk(left) { Some(StripKind::Sidewalk) } else { sec.outer_strip(left) }
             };
             // Looking away from the node: at `a` that's the a→b direction; at `b` sides swap.
+            let (into, out) = if at_a { (LaneDir::Backward, LaneDir::Forward) } else { (LaneDir::Forward, LaneDir::Backward) };
+            let (lanes_in, lanes_out) = (sec.lanes(into).len(), sec.lanes(out).len());
             let (paved, outer, side_fill) = if at_a {
                 ((cl, cr), (ol, or), (fill(true), fill(false)))
             } else {
@@ -261,6 +278,13 @@ impl NetworkGeometry {
                 lane_trim: 0.0,
                 crosswalk: false,
                 side_fill,
+                dir8: net.dir_from(sid, nid),
+                lanes_in,
+                lanes_out,
+                available: 0,
+                arrows: vec![],
+                arrows_custom: false,
+                control: LegControl::Priority,
             });
         }
         legs.sort_by(|a, b| a.angle.total_cmp(&b.angle).then(a.seg.cmp(&b.seg)));
@@ -285,7 +309,9 @@ impl NetworkGeometry {
                 }
                 let (ui, uj) = (legs[i].dir, legs[j].dir);
                 let (ni, nj) = (ui.perp(), uj.perp());
-                let radius = cat.base_of(net.segment(legs[i].seg).preset).curb_radius
+                let radius = cat
+                    .base_of(net.segment(legs[i].seg).preset)
+                    .curb_radius
                     .max(cat.base_of(net.segment(legs[j].seg).preset).curb_radius);
                 // Curb return tangent length. Obtuse/right corners use the full
                 // radius (R / tan(θ/2) ≤ R); acute corners get a tighter return
@@ -311,8 +337,56 @@ impl NetworkGeometry {
             }
             for (k, leg) in legs.iter_mut().enumerate() {
                 leg.trim = trims[k];
-                leg.crosswalk = n >= 3 && leg.side_fill.0 == Some(StripKind::Sidewalk) && leg.side_fill.1 == Some(StripKind::Sidewalk);
+                let default =
+                    n >= 3 && leg.side_fill.0 == Some(StripKind::Sidewalk) && leg.side_fill.1 == Some(StripKind::Sidewalk);
+                leg.crosswalk = net.rules.leg(nid, leg.dir8).and_then(|c| c.crosswalk).unwrap_or(default);
                 leg.lane_trim = leg.trim + if leg.crosswalk { CROSSWALK_ROOM } else { 0.5 };
+            }
+        }
+        let mut control = ResolvedControl::default();
+        if kind != NodeKind::Pass {
+            let cfg = net.rules.junction(nid);
+            for i in 0..n {
+                let mut avail = 0;
+                for j in 0..n {
+                    if legs[j].lanes_out == 0 {
+                        continue;
+                    }
+                    if i == j {
+                        if kind == NodeKind::DeadEnd {
+                            avail |= UTURN;
+                        }
+                        continue;
+                    }
+                    avail |= rules::movement(-legs[i].dir, legs[j].dir, false);
+                }
+                let leg_cfg = cfg.and_then(|c| c.legs.get(&legs[i].dir8.index()));
+                let banned = leg_cfg.map(|c| c.banned).unwrap_or(0);
+                let can_u = if legs[i].lanes_out > 0 { UTURN } else { 0 };
+                let leg = &mut legs[i];
+                leg.available = avail & !banned;
+                leg.arrows = rules::default_arrows(leg.lanes_in, leg.available);
+                if let Some(c) = leg_cfg {
+                    for (&k, &a) in &c.lane_arrows {
+                        let a = a & (leg.available | can_u) & !banned;
+                        if (k as usize) < leg.arrows.len() && a != 0 && leg.arrows[k as usize] != a {
+                            leg.arrows[k as usize] = a;
+                            leg.arrows_custom = true;
+                        }
+                    }
+                }
+            }
+            let infos: Vec<LegInfo> = legs
+                .iter()
+                .map(|l| {
+                    let base = cat.base_of(net.segment(l.seg).preset);
+                    let rank = base.straight.iter().filter(|s| matches!(s, crate::catalog::Slot::Lane { .. })).count() as u32;
+                    LegInfo { dir: l.dir, dir8: l.dir8, rank, lanes_in: l.lanes_in }
+                })
+                .collect();
+            control = rules::resolve_control(&infos, cfg);
+            for (leg, c) in legs.iter_mut().zip(&control.legs) {
+                leg.control = *c;
             }
         }
         JunctionGeom {
@@ -323,6 +397,7 @@ impl NetworkGeometry {
             paved: vec![],
             corners: vec![],
             footprint: vec![],
+            control,
         }
     }
 
@@ -387,9 +462,7 @@ impl NetworkGeometry {
                 } else {
                     // Resample to equal counts.
                     let m = inner.len().max(outer_curve.len());
-                    let rs = |v: &Vec<Vec3>| -> Vec<Vec3> {
-                        (0..m).map(|k| v[(k * (v.len() - 1)) / (m - 1).max(1)]).collect()
-                    };
+                    let rs = |v: &Vec<Vec3>| -> Vec<Vec3> { (0..m).map(|k| v[(k * (v.len() - 1)) / (m - 1).max(1)]).collect() };
                     corners.push((k, rs(&inner), rs(&outer_curve)));
                 }
             }
@@ -701,8 +774,12 @@ impl NetworkGeometry {
         }
         // Stop lines and crosswalks at junction ends.
         for at_a in [true, false] {
-            let Some(jg) = self.nodes.get(&if at_a { seg.a } else { seg.b }) else { continue };
-            let Some(leg) = jg.legs.iter().find(|l| l.seg == id && l.at_a == at_a) else { continue };
+            let Some(jg) = self.nodes.get(&if at_a { seg.a } else { seg.b }) else {
+                continue;
+            };
+            let Some(leg) = jg.legs.iter().find(|l| l.seg == id && l.at_a == at_a) else {
+                continue;
+            };
             if jg.kind != NodeKind::Junction {
                 continue;
             }
@@ -725,7 +802,7 @@ impl NetworkGeometry {
                     x += 1.1;
                 }
             }
-            // Stop line across lanes heading into this node.
+            // Stop line across lanes heading into this node, by control.
             let into = if at_a { LaneDir::Backward } else { LaneDir::Forward };
             let lanes = sec.lanes(into);
             if !lanes.is_empty() {
@@ -733,8 +810,35 @@ impl NetworkGeometry {
                 let hi = lanes.iter().map(|l| l.1).fold(f32::MAX, f32::min);
                 let s = s_of(leg.lane_trim - 0.3);
                 let (p, n, z, ..) = at(s);
-                let d = n.perp() * -1.0;
-                quad_line(m.part(RoadMaterial::MarkingWhite), (p + n * lo).extend(z + 0.03), (p + n * hi).extend(z + 0.03), d, 0.45);
+                // Unit vector along the road towards the node.
+                let toward = if at_a { n.perp() } else { -n.perp() };
+                let white = m.part(RoadMaterial::MarkingWhite);
+                match leg.control {
+                    LegControl::Stop | LegControl::Signal => {
+                        quad_line(white, (p + n * lo).extend(z + 0.03), (p + n * hi).extend(z + 0.03), -n.perp(), 0.45);
+                    }
+                    LegControl::Yield => {
+                        // A row of triangles pointing at approaching drivers.
+                        let mut x = hi + 0.2;
+                        while x + 0.7 <= lo {
+                            let q = |off: f32, back: f32| (p + n * off - toward * back).extend(z + 0.03);
+                            fan_up(white, &[q(x, 0.0), q(x + 0.35, 1.0), q(x + 0.7, 0.0)]);
+                            x += 1.0;
+                        }
+                    }
+                    LegControl::Priority => {}
+                }
+                // Lane arrows on multi-lane approaches (or where they were changed).
+                if leg.lanes_in >= 2 || leg.arrows_custom {
+                    let (p, n, z, ..) = at(s_of(leg.lane_trim + 6.0));
+                    for (k, &(l, r)) in lanes.iter().enumerate() {
+                        let a = leg.arrows.get(k).copied().unwrap_or(0);
+                        let c = p + n * ((l + r) * 0.5);
+                        // Local frame: `u` towards the node, `v` to the driver's left.
+                        let v = toward.perp();
+                        arrow_marking(white, c, toward, v, z + 0.03, a);
+                    }
+                }
             }
         }
     }
@@ -838,6 +942,47 @@ fn dashed(
         let e = (s + on).min(s1);
         ribbon_line(part, &stops(s, e), width, line);
         s += on + off;
+    }
+}
+
+/// Painted lane arrow (`a` = movement bits) centered at `c`; `u` points along
+/// travel, `v` to the driver's left.
+fn arrow_marking(part: &mut MeshPart, c: Vec2, u: Vec2, v: Vec2, z: f32, a: Arrows) {
+    use crate::rules::{LEFT, RIGHT, STRAIGHT, UTURN};
+    let q = |x: f32, y: f32| (c + u * x + v * y).extend(z);
+    let w = 0.15;
+    if a == 0 {
+        return;
+    }
+    // Shaft.
+    let top = if a & STRAIGHT != 0 { 0.9 } else { 0.15 };
+    fan_up(part, &[q(-2.2, -w), q(top, -w), q(top, w), q(-2.2, w)]);
+    if a & STRAIGHT != 0 {
+        fan_up(part, &[q(0.9, -0.5), q(2.1, 0.0), q(0.9, 0.5)]);
+    }
+    for (bit, side) in [(LEFT, 1.0f32), (RIGHT, -1.0)] {
+        if a & bit != 0 {
+            fan_up(part, &[q(-0.15, 0.0), q(-0.15, side * 0.7), q(0.15, side * 0.7), q(0.15, 0.0)]);
+            let tri = [q(-0.55, side * 0.7), q(0.0, side * 1.6), q(0.55, side * 0.7)];
+            fan_up(part, &tri);
+        }
+    }
+    if a & UTURN != 0 {
+        // Hook back on the left.
+        fan_up(part, &[q(0.0, w), q(0.0, 0.9), q(0.3, 0.9), q(0.3, w)]);
+        fan_up(part, &[q(0.3, 0.6), q(-0.9, 0.6), q(-0.9, 0.9), q(0.3, 0.9)]);
+        fan_up(part, &[q(-0.9, 0.3), q(-1.7, 0.75), q(-0.9, 1.2)]);
+    }
+}
+
+/// Fan a convex polygon so it faces up (+z) whatever its winding.
+fn fan_up(part: &mut MeshPart, pts: &[Vec3]) {
+    let area: f32 = (0..pts.len()).map(|i| pts[i].truncate().perp_dot(pts[(i + 1) % pts.len()].truncate())).sum();
+    if area >= 0.0 {
+        part.fan(pts);
+    } else {
+        let rev: Vec<Vec3> = pts.iter().rev().copied().collect();
+        part.fan(&rev);
     }
 }
 
@@ -969,7 +1114,11 @@ mod tests {
         let j = &g.nodes[&center];
         assert_eq!(j.kind, NodeKind::Junction);
         assert_eq!(j.legs.len(), 4);
-        assert!(j.legs.iter().all(|l| l.crosswalk && l.trim > 7.0 && l.trim < 20.0), "{:?}", j.legs.iter().map(|l| l.trim).collect::<Vec<_>>());
+        assert!(
+            j.legs.iter().all(|l| l.crosswalk && l.trim > 7.0 && l.trim < 20.0),
+            "{:?}",
+            j.legs.iter().map(|l| l.trim).collect::<Vec<_>>()
+        );
         assert_eq!(j.corners.len(), 4);
         assert!(!j.footprint.is_empty());
         let all: Vec<SegmentId> = net.segments().map(|(i, _)| i).collect();
@@ -1012,7 +1161,14 @@ mod tests {
                     straight((1, 1), (21, 1)),
                     Piece {
                         a: HalfPos::new(21, 1),
-                        b: crate::network::curve_end(HalfPos::new(21, 1), isopolis_geom::Dir8::E, isopolis_geom::Dir8::NE, 64.0, 1).unwrap(),
+                        b: crate::network::curve_end(
+                            HalfPos::new(21, 1),
+                            isopolis_geom::Dir8::E,
+                            isopolis_geom::Dir8::NE,
+                            64.0,
+                            1,
+                        )
+                        .unwrap(),
                         shape: Shape::Curve { start_dir: isopolis_geom::Dir8::E, end_dir: isopolis_geom::Dir8::NE, radius: 64.0 },
                     },
                 ],
@@ -1042,7 +1198,8 @@ mod acute_junctions {
         let flat = |_: Vec2| 5.0;
         let street = cat.preset_id("street").unwrap();
         let av = cat.preset_id("plain_avenue").unwrap();
-        net.add_pieces(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], street, flat).unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], street, flat)
+            .unwrap();
         net.add_pieces(&[Piece { a: HalfPos::new(6, 0), b: HalfPos::new(36, 30), shape: Shape::Straight }], av, flat).unwrap();
         let g = NetworkGeometry::build(&net, &cat);
         let jg = g.nodes.values().find(|j| j.kind == NodeKind::Junction).expect("crossing");

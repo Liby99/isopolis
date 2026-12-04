@@ -14,6 +14,12 @@
   - Milestone 1 (geometry) — done: half-cell lattice and segment model, road catalog
     (`core/assets/roads/base_game.ron`), drag planner (straight, 45° bend, smooth curve, no zig-zags),
     footprints, cross-section meshes, junction shapes, elevation profiles and terrain grading.
+  - Milestone 2 (lanes and rules) — done: car, bike, tram and pedestrian lanes plus parking spots from
+    cross-sections; lane arrows and junction control derived from geometry, with overrides (control,
+    crosswalks, arrows, priority road, turn restrictions); stop, yield, all-way stop and fixed-time
+    signals in the traffic sim; lane changes; vehicles kept across road edits.
+    Still open: rebuilding only the edited part of the network (today: full rebuild, vehicles
+    carried over by lane key), simulating bikes, trams and pedestrians, pedestrian conflicts at crosswalks.
 - **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
 - Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
 - Shadow proxies; depth of field.

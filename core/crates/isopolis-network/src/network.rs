@@ -1,9 +1,10 @@
 //! Persistent road network: nodes on the half-cell lattice and segments
 //! (straight or curve) between them.
 
+use crate::NetworkError;
 use crate::catalog::{PresetId, RoadCatalog};
 use crate::lattice::{HALF, HalfPos, on_centerline};
-use crate::NetworkError;
+use crate::rules::TrafficRules;
 use glam::Vec2;
 use isopolis_geom::{CELL, Cell, Dir8};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,11 @@ pub struct Node {
 pub enum Shape {
     Straight,
     /// Lead-in along `start_dir`, circular arc of `radius` m, lead-out along `end_dir`.
-    Curve { start_dir: Dir8, end_dir: Dir8, radius: f32 },
+    Curve {
+        start_dir: Dir8,
+        end_dir: Dir8,
+        radius: f32,
+    },
 }
 
 /// Vertical level (reserved: elevated and underground come later).
@@ -108,7 +113,9 @@ pub fn curve_end(a: HalfPos, d0: Dir8, d1: Dir8, radius: f32, width: u8) -> Opti
             if !on_centerline(e, width, d1) {
                 continue;
             }
-            let Some((l1, l2)) = curve_leads(a.world(), e.world(), v0, v1, radius) else { continue };
+            let Some((l1, l2)) = curve_leads(a.world(), e.world(), v0, v1, radius) else {
+                continue;
+            };
             if l1 < -1e-3 || l2 < -1e-3 {
                 continue;
             }
@@ -239,6 +246,9 @@ pub struct RoadNetwork {
     adj: BTreeMap<NodeId, Vec<SegmentId>>,
     next_node: NodeId,
     next_segment: SegmentId,
+    /// Traffic configuration overrides.
+    #[serde(default)]
+    pub rules: TrafficRules,
 }
 
 impl RoadNetwork {
@@ -289,7 +299,11 @@ impl RoadNetwork {
                 if node == s.a { d } else { d.opposite() }
             }
             Shape::Curve { start_dir, end_dir, .. } => {
-                if node == s.a { start_dir } else { end_dir.opposite() }
+                if node == s.a {
+                    start_dir
+                } else {
+                    end_dir.opposite()
+                }
             }
         }
     }
@@ -372,9 +386,7 @@ impl RoadNetwork {
         let n = ((len / PROFILE_STEP).round() as usize).max(1);
         let sg = &self.segments[&seg];
         let (za, zb) = (self.nodes[&sg.a].elevation, self.nodes[&sg.b].elevation);
-        let mut z: Vec<f32> = (0..=n)
-            .map(|i| ground(crate::geometry::sample_line(&line, len * i as f32 / n as f32).0))
-            .collect();
+        let mut z: Vec<f32> = (0..=n).map(|i| ground(crate::geometry::sample_line(&line, len * i as f32 / n as f32).0)).collect();
         z[0] = za;
         z[n] = zb;
         // Smooth (binomial filter, σ ≈ 2 cells), keeping the pinned ends.
@@ -411,10 +423,14 @@ impl RoadNetwork {
         }
         let ds = len / n as f32;
         let (pa, pb) = (self.nodes[&sg.a].pos, self.nodes[&sg.b].pos);
-        let Some((dir, _)) = pa.dir_to(pb) else { return };
+        let Some((dir, _)) = pa.dir_to(pb) else {
+            return;
+        };
         let (dx, dy) = dir.offset();
         // Lattice coordinate along the road of sample i; even = cell-corner line.
-        let coord = |i: usize| if dx != 0 { pa.x + dx * i as i32 } else { pa.y + dy * i as i32 };
+        let coord = |i: usize| {
+            if dx != 0 { pa.x + dx * i as i32 } else { pa.y + dy * i as i32 }
+        };
         let mut pinned = vec![false; n + 1];
         z[0] = za;
         z[n] = zb;
@@ -465,8 +481,7 @@ impl RoadNetwork {
     /// Cells claimed by a segment (junction areas are added by the geometry layer).
     pub fn segment_footprint(&self, seg: SegmentId, catalog: &RoadCatalog) -> Vec<Cell> {
         let w = self.width_of(seg, catalog);
-        let pts: Vec<(Vec2, f32)> =
-            self.centerline(seg).iter().map(|c| (c.p, claim_half_width(w, diagonality(c.dir)))).collect();
+        let pts: Vec<(Vec2, f32)> = self.centerline(seg).iter().map(|c| (c.p, claim_half_width(w, diagonality(c.dir)))).collect();
         rasterize_band(&pts)
     }
 
@@ -493,6 +508,7 @@ impl RoadNetwork {
     /// Remove a segment and any nodes it leaves orphaned.
     pub fn remove_segment(&mut self, id: SegmentId) -> Option<Segment> {
         let s = self.segments.remove(&id)?;
+        self.rules.forget_segment(id);
         for n in [s.a, s.b] {
             let list = self.adj.get_mut(&n).expect("adjacency");
             list.retain(|x| *x != id);
@@ -500,6 +516,7 @@ impl RoadNetwork {
                 self.adj.remove(&n);
                 let node = self.nodes.remove(&n).expect("node");
                 self.by_pos.remove(&node.pos);
+                self.rules.forget_node(n);
             }
         }
         Some(s)
@@ -521,9 +538,11 @@ impl RoadNetwork {
         let zc = old(cut);
         let n = self.get_or_add_node(p, |_| zc);
         // Insert the halves first so the endpoints are never orphaned.
-        self.insert_segment(Segment { a: s.a, b: n, profile: p1, ..s.clone() });
-        self.insert_segment(Segment { a: n, b: s.b, profile: p2, ..s });
+        let h1 = self.insert_segment(Segment { a: s.a, b: n, profile: p1, ..s.clone() });
+        let h2 = self.insert_segment(Segment { a: n, b: s.b, profile: p2, ..s });
+        let cfg = self.rules.segment(seg).cloned();
         self.remove_segment(seg);
+        self.rules.copy_segment(cfg, &[h1, h2]);
         n
     }
 
@@ -605,9 +624,13 @@ impl RoadNetwork {
                             for k in [0, n] {
                                 let p = piece.a.step(d, k);
                                 if let Some((dd, kk)) = c.dir_to(p)
-                                    && (dd == e) && kk > 0 && kk < m && !self.by_pos.contains_key(&p) {
-                                        self.split_line_at(p);
-                                    }
+                                    && (dd == e)
+                                    && kk > 0
+                                    && kk < m
+                                    && !self.by_pos.contains_key(&p)
+                                {
+                                    self.split_line_at(p);
+                                }
                             }
                             continue;
                         }
@@ -649,7 +672,14 @@ impl RoadNetwork {
                             sg.shape == Shape::Straight && ((sg.a == a && sg.b == b) || (sg.a == b && sg.b == a))
                         });
                         if !exists {
-                            let id = self.insert_segment(Segment { a, b, shape: Shape::Straight, preset, level: Level::Ground, profile: vec![] });
+                            let id = self.insert_segment(Segment {
+                                a,
+                                b,
+                                shape: Shape::Straight,
+                                preset,
+                                level: Level::Ground,
+                                profile: vec![],
+                            });
                             self.fit_profile(id, elevation);
                             new_ids.push(id);
                         }
@@ -661,15 +691,18 @@ impl RoadNetwork {
                         if self.by_pos.contains_key(&p) {
                             continue;
                         }
-                        if let Some((sid, ..)) = self.straight_lines().into_iter().find(|&(_, c, e, m)| {
-                            c.dir_to(p).is_some_and(|(dd, k)| dd == e && k > 0 && k < m)
-                        }) {
+                        if let Some((sid, ..)) = self
+                            .straight_lines()
+                            .into_iter()
+                            .find(|&(_, c, e, m)| c.dir_to(p).is_some_and(|(dd, k)| dd == e && k > 0 && k < m))
+                        {
                             self.split_at(sid, p);
                         }
                     }
                     let a = self.get_or_add_node(piece.a, elevation);
                     let b = self.get_or_add_node(piece.b, elevation);
-                    let id = self.insert_segment(Segment { a, b, shape: piece.shape, preset, level: Level::Ground, profile: vec![] });
+                    let id =
+                        self.insert_segment(Segment { a, b, shape: piece.shape, preset, level: Level::Ground, profile: vec![] });
                     self.fit_profile(id, elevation);
                     new_ids.push(id);
                 }
@@ -765,6 +798,7 @@ impl RoadNetwork {
                 h.f32(*z);
             }
         }
+        self.rules.hash_into(h);
     }
 }
 
@@ -825,7 +859,8 @@ mod tests {
         n.add_pieces(&[Piece { a: HalfPos::new(11, 11), b: HalfPos::new(11, 21), shape: Shape::Straight }], 0, flat).unwrap();
         assert_eq!(n.segment_count(), 3);
         // Re-drawing an existing stretch adds nothing.
-        let added = n.add_pieces(&[Piece { a: HalfPos::new(1, 11), b: HalfPos::new(21, 11), shape: Shape::Straight }], 0, flat).unwrap();
+        let added =
+            n.add_pieces(&[Piece { a: HalfPos::new(1, 11), b: HalfPos::new(21, 11), shape: Shape::Straight }], 0, flat).unwrap();
         assert!(added.is_empty());
         assert_eq!(n.segment_count(), 3);
     }
@@ -846,11 +881,15 @@ mod tests {
         let avenue = cat.preset_id("boulevard").unwrap();
         let mut n = RoadNetwork::new();
         // Width-1 diagonal through edge midpoints: y − x odd.
-        let ids = n.add_pieces(&[Piece { a: HalfPos::new(10, 11), b: HalfPos::new(30, 31), shape: Shape::Straight }], street, flat).unwrap();
+        let ids = n
+            .add_pieces(&[Piece { a: HalfPos::new(10, 11), b: HalfPos::new(30, 31), shape: Shape::Straight }], street, flat)
+            .unwrap();
         let fp = n.segment_footprint(ids[0], &cat);
         // 2-cell staircase: ~2 cells per diagonal step (10 steps of a cell).
         assert!((18..=22).contains(&fp.len()), "width-1 diagonal staircase: {} cells", fp.len());
-        let ids = n.add_pieces(&[Piece { a: HalfPos::new(40, 0), b: HalfPos::new(60, 20), shape: Shape::Straight }], avenue, flat).unwrap();
+        let ids = n
+            .add_pieces(&[Piece { a: HalfPos::new(40, 0), b: HalfPos::new(60, 20), shape: Shape::Straight }], avenue, flat)
+            .unwrap();
         let fp = n.segment_footprint(ids[0], &cat);
         assert!((28..=32).contains(&fp.len()), "width-2 diagonal staircase: {} cells", fp.len());
     }
@@ -863,14 +902,24 @@ mod tests {
         let mut n = RoadNetwork::new();
         // East-west road climbs; its knots bend only on cell-corner lines.
         let ids = n
-            .add_pieces_graded(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], 0, ground, grade)
+            .add_pieces_graded(
+                &[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }],
+                0,
+                ground,
+                grade,
+            )
             .unwrap();
         let ew = ids[0];
         let pr = n.segment(ew).profile.clone();
         assert!(pr.last().unwrap() - pr[0] > 5.0, "climbs: {pr:?}");
         // A north-south road crosses it: level across, so the crossing is a level pad.
-        n.add_pieces_graded(&[Piece { a: HalfPos::new(21, 1), b: HalfPos::new(21, 41), shape: Shape::Straight }], 0, ground, grade)
-            .unwrap();
+        n.add_pieces_graded(
+            &[Piece { a: HalfPos::new(21, 1), b: HalfPos::new(21, 41), shape: Shape::Straight }],
+            0,
+            ground,
+            grade,
+        )
+        .unwrap();
         let x = n.node_at(HalfPos::new(21, 21)).unwrap();
         let z0 = n.node(x).elevation;
         for &sid in n.node_segments(x) {
@@ -886,7 +935,12 @@ mod tests {
         }
         // Diagonal on the slope is level, at the height of the road it starts on.
         let ids = n
-            .add_pieces_graded(&[Piece { a: HalfPos::new(9, 21), b: HalfPos::new(9 - 6, 21 + 6), shape: Shape::Straight }], 0, ground, grade)
+            .add_pieces_graded(
+                &[Piece { a: HalfPos::new(9, 21), b: HalfPos::new(9 - 6, 21 + 6), shape: Shape::Straight }],
+                0,
+                ground,
+                grade,
+            )
             .unwrap();
         let d = n.segment(ids[0]);
         assert!(d.profile.iter().all(|v| (v - d.profile[0]).abs() < 1e-4), "{:?}", d.profile);

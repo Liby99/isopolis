@@ -1,8 +1,9 @@
 //! Derived lane graph built from the road network and its geometry.
 
-use crate::catalog::{LaneDir, RoadCatalog};
-use crate::geometry::{NetworkGeometry, NodeKind, sample_line};
-use crate::network::{RoadNetwork, SegmentId};
+use crate::catalog::{LaneDir, RoadCatalog, Section, SectionKind, StripKind, ZoneRole};
+use crate::geometry::{CURB_HEIGHT, JunctionGeom, NetworkGeometry, NodeKind, sample_line};
+use crate::network::{NodeId, RoadNetwork, SegmentId};
+use crate::rules::{self, Arrows, JunctionControl, LaneRestriction, LegControl, RIGHT, STRAIGHT, SignalProgram, UTURN};
 use glam::{Vec2, Vec3};
 use isopolis_geom::{Cell, Dir8};
 use serde::{Deserialize, Serialize};
@@ -64,23 +65,52 @@ impl Polyline {
     }
 }
 
+/// What travels on a lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum LaneMode {
+    Car,
+    Bike,
+    Tram,
+    Pedestrian,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneKind {
     /// A lane along a segment. `forward` = travels from segment end `a` to `b`;
-    /// `index` counts from the curb (0 = rightmost).
+    /// `index` counts lanes of the same mode and direction from the curb (0 = outermost).
     Segment { segment: SegmentId, forward: bool, index: u8 },
-    /// A turn/through lane inside a junction from lane `from` to lane `to`.
-    Connector { junction: u32, from: LaneId, to: LaneId },
+    /// A path inside a node from lane `from` to lane `to` (a turn, a crossing
+    /// or a sidewalk corner). `turn` is the movement for car connectors.
+    Connector { junction: u32, from: LaneId, to: LaneId, turn: Arrows },
+}
+
+/// Identifies a segment lane independently of its id.
+pub type SegLaneKey = (SegmentId, LaneMode, bool, u8);
+
+/// Identifies a lane independently of its id, so state can follow a rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LaneKey {
+    Seg(SegLaneKey),
+    Conn(NodeId, SegLaneKey, SegLaneKey),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lane {
     pub kind: LaneKind,
+    pub mode: LaneMode,
+    pub restriction: LaneRestriction,
     pub path: Polyline,
     pub speed_limit: f32,
     pub next: Vec<LaneId>,
-    /// Junction (index into `LaneGraph::junctions`) this lane ends at.
+    /// Junction (index into `LaneGraph::junctions`) this lane ends at, for
+    /// car lanes arriving at a controlled junction.
     pub end_junction: Option<u32>,
+    /// Leg index within that junction.
+    pub end_leg: u8,
+    /// Neighbouring lanes of the same mode and direction (lane changes):
+    /// `left` is one step away from the curb.
+    pub left: Option<LaneId>,
+    pub right: Option<LaneId>,
 }
 
 impl Lane {
@@ -90,24 +120,61 @@ impl Lane {
     pub fn is_connector(&self) -> bool {
         matches!(self.kind, LaneKind::Connector { .. })
     }
+    /// Whether `other` is a lane-change neighbour of this lane.
+    pub fn is_sibling(&self, other: LaneId) -> bool {
+        self.left == Some(other) || self.right == Some(other)
+    }
+}
+
+/// One leg of a junction as traffic sees it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JunctionLeg {
+    pub control: LegControl,
+    /// Car lanes arriving on this leg, from the curb.
+    pub incoming: Vec<LaneId>,
+    pub arrows: Vec<Arrows>,
 }
 
 /// Connector set at one junction node.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Junction {
-    pub node: u32,
+    pub node: NodeId,
     pub pos: Vec3,
+    pub control: JunctionControl,
+    pub legs: Vec<JunctionLeg>,
+    pub signal: Option<SignalProgram>,
+    /// Car connectors.
     pub connectors: Vec<LaneId>,
+    /// Leg each car connector starts from.
+    pub conn_leg: Vec<u8>,
     /// `conflicts[i]` lists indices into `connectors` that conflict with connector `i`.
     pub conflicts: Vec<Vec<u16>>,
+    /// Bike, tram and pedestrian connectors.
+    pub other: Vec<LaneId>,
+}
+
+impl Junction {
+    pub fn local(&self, conn: LaneId) -> Option<usize> {
+        self.connectors.iter().position(|&c| c == conn)
+    }
+}
+
+/// A parking spot along a parking strip.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ParkingSpot {
+    pub segment: SegmentId,
+    pub pos: Vec3,
+    /// Unit direction the spot faces (along the road).
+    pub dir: Vec3,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LaneGraph {
     pub junctions: Vec<Junction>,
     pub lanes: Vec<Lane>,
-    /// For each road cell, segment lanes passing it and the arc length nearest the cell center.
+    /// For each road cell, car lanes passing it and the arc length nearest the cell center.
     pub cell_lanes: BTreeMap<Cell, Vec<(LaneId, f32)>>,
+    pub parking: Vec<ParkingSpot>,
 }
 
 fn cubic(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
@@ -128,64 +195,186 @@ fn polylines_cross(a: &Polyline, b: &Polyline) -> bool {
     })
 }
 
-/// Lanes of a segment end, as seen from a node.
-struct EndLanes {
-    incoming: Vec<LaneId>, // index 0 = rightmost (curb)
-    outgoing: Vec<LaneId>,
-    dir: Vec2,             // away from node
+/// A lane to derive from a section strip: which strip, its lateral shift
+/// within the strip, and the travel direction.
+#[derive(Clone, Copy)]
+struct LaneSpec {
+    mode: LaneMode,
+    forward: bool,
+    strip: usize,
+    shift: f32,
+    lift: f32,
+}
+
+fn lane_specs(sec: &Section) -> (Vec<LaneSpec>, Vec<usize>) {
+    let mut v = vec![];
+    let mut parking = vec![];
+    for (i, st) in sec.strips.iter().enumerate() {
+        let c = (st.left + st.right) * 0.5;
+        let w = st.left - st.right;
+        let spec = |mode, forward, shift, lift| LaneSpec { mode, forward, strip: i, shift, lift };
+        match st.kind {
+            SectionKind::Lane(d) => v.push(spec(LaneMode::Car, d == LaneDir::Forward, 0.0, 0.0)),
+            SectionKind::Fill(StripKind::BikeLane, _) => v.push(spec(LaneMode::Bike, c < 0.0, 0.0, 0.0)),
+            SectionKind::Fill(StripKind::TramTracks, _) => {
+                v.push(spec(LaneMode::Tram, true, -w * 0.25, 0.0));
+                v.push(spec(LaneMode::Tram, false, w * 0.25, 0.0));
+            }
+            SectionKind::Fill(StripKind::Sidewalk, ZoneRole::Edge) => {
+                v.push(spec(LaneMode::Pedestrian, true, 0.0, CURB_HEIGHT));
+                v.push(spec(LaneMode::Pedestrian, false, 0.0, CURB_HEIGHT));
+            }
+            SectionKind::Fill(StripKind::Parking, _) => parking.push(i),
+            _ => {}
+        }
+    }
+    (v, parking)
+}
+
+/// Lanes of one segment, grouped by (mode, forward), each ordered from the curb.
+#[derive(Default)]
+struct SegLanes {
+    groups: BTreeMap<(LaneMode, bool), Vec<LaneId>>,
+    /// Sidewalk lanes: (offset from centerline at `a`, forward id, backward id).
+    sidewalks: Vec<(f32, LaneId, LaneId)>,
+}
+
+impl SegLanes {
+    fn get(&self, mode: LaneMode, forward: bool) -> &[LaneId] {
+        self.groups.get(&(mode, forward)).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    /// (arriving, leaving) lanes of `mode` at the segment end `at_a`.
+    fn at_end(&self, mode: LaneMode, at_a: bool) -> (&[LaneId], &[LaneId]) {
+        if at_a { (self.get(mode, false), self.get(mode, true)) } else { (self.get(mode, true), self.get(mode, false)) }
+    }
 }
 
 impl LaneGraph {
     pub fn build(net: &RoadNetwork, cat: &RoadCatalog, geom: &NetworkGeometry) -> Self {
         let mut g = LaneGraph::default();
-        // seg → (forward lanes, backward lanes), each from the curb.
-        let mut seg_lanes: BTreeMap<SegmentId, (Vec<LaneId>, Vec<LaneId>)> = BTreeMap::new();
+        let mut seg_lanes: BTreeMap<SegmentId, SegLanes> = BTreeMap::new();
         for (&sid, sg) in &geom.segs {
             let seg = net.segment(sid);
             let base = cat.base_of(seg.preset);
-            let speed = base.speed_kmh / 3.6;
-            let (s0, s1) = (sg.lane_trim_a, sg.length - sg.lane_trim_b);
-            if s1 - s0 < 0.5 {
-                seg_lanes.insert(sid, (vec![], vec![]));
-                continue;
+            let seg_cfg = net.rules.segment(sid);
+            let speed = seg_cfg.and_then(|c| c.speed_kmh).unwrap_or(base.speed_kmh) / 3.6;
+            let mut out = SegLanes::default();
+            let sec0 = geom.section_at(net, cat, sid, sg.line[0].dir);
+            let (specs, parking) = lane_specs(&sec0);
+            // Curb order within each (mode, direction) group.
+            let mut order: BTreeMap<(LaneMode, bool), Vec<usize>> = BTreeMap::new();
+            for (k, sp) in specs.iter().enumerate() {
+                order.entry((sp.mode, sp.forward)).or_default().push(k);
             }
-            let mut stops = vec![s0];
-            stops.extend(sg.line.iter().map(|c| c.s).filter(|&s| s > s0 + 0.05 && s < s1 - 0.05));
-            stops.push(s1);
-            let mut entry = (vec![], vec![]);
-            for dir in [LaneDir::Forward, LaneDir::Backward] {
-                let count = geom.section_at(net, cat, sid, sg.line[0].dir).lanes(dir).len();
-                for idx in 0..count {
+            let offset = |sp: &LaneSpec| {
+                let st = sec0.strips[sp.strip];
+                (st.left + st.right) * 0.5 + sp.shift
+            };
+            for ((_, fwd), list) in order.iter_mut() {
+                list.sort_by(|&a, &b| {
+                    let (oa, ob) = (offset(&specs[a]), offset(&specs[b]));
+                    if *fwd { oa.total_cmp(&ob) } else { ob.total_cmp(&oa) }
+                });
+            }
+            let walk_range = (sg.trim_a, sg.length - sg.trim_b);
+            let drive_range = (sg.lane_trim_a, sg.length - sg.lane_trim_b);
+            for ((mode, fwd), list) in &order {
+                let (s0, s1) = if *mode == LaneMode::Pedestrian { walk_range } else { drive_range };
+                if s1 - s0 < 0.5 {
+                    continue;
+                }
+                let mut stops = vec![s0];
+                stops.extend(sg.line.iter().map(|c| c.s).filter(|&s| s > s0 + 0.05 && s < s1 - 0.05));
+                stops.push(s1);
+                let mut ids = vec![];
+                for (idx, &k) in list.iter().enumerate() {
+                    let sp = specs[k];
                     let mut pts: Vec<Vec3> = stops
                         .iter()
                         .map(|&s| {
                             let (p, d) = sample_line(&sg.line, s);
                             let sec = geom.section_at(net, cat, sid, d);
-                            let (l, r) = sec.lanes(dir)[idx];
-                            (p + d.perp() * ((l + r) * 0.5)).extend(net.elevation_at(sid, s, sg.length))
+                            let st = sec.strips.get(sp.strip).copied().unwrap_or(sec0.strips[sp.strip]);
+                            let off = (st.left + st.right) * 0.5 + sp.shift;
+                            (p + d.perp() * off).extend(net.elevation_at(sid, s, sg.length) + sp.lift)
                         })
                         .collect();
-                    if dir == LaneDir::Backward {
+                    if !fwd {
                         pts.reverse();
                     }
                     let id = g.lanes.len() as LaneId;
                     let narrow = sg.content_f > 0.5;
+                    let speed_limit = match mode {
+                        LaneMode::Car | LaneMode::Tram => speed * if narrow { 0.9 } else { 1.0 },
+                        LaneMode::Bike => speed.min(6.0),
+                        LaneMode::Pedestrian => 1.4,
+                    };
+                    let restriction = if *mode == LaneMode::Car {
+                        seg_cfg.and_then(|c| c.restrictions.get(&(*fwd, idx as u8)).copied()).unwrap_or_default()
+                    } else {
+                        LaneRestriction::None
+                    };
                     g.lanes.push(Lane {
-                        kind: LaneKind::Segment { segment: sid, forward: dir == LaneDir::Forward, index: idx as u8 },
+                        kind: LaneKind::Segment { segment: sid, forward: *fwd, index: idx as u8 },
+                        mode: *mode,
+                        restriction,
                         path: Polyline::new(pts),
-                        speed_limit: speed * if narrow { 0.9 } else { 1.0 },
+                        speed_limit,
                         next: vec![],
                         end_junction: None,
+                        end_leg: 0,
+                        left: None,
+                        right: None,
                     });
-                    if dir == LaneDir::Forward { entry.0.push(id) } else { entry.1.push(id) }
-                    let path = &g.lanes[id as usize].path;
-                    for c in &sg.footprint {
-                        let s = path.project(c.center());
-                        g.cell_lanes.entry(*c).or_default().push((id, s));
+                    if *mode == LaneMode::Car && restriction == LaneRestriction::None {
+                        let path = &g.lanes[id as usize].path;
+                        for c in &sg.footprint {
+                            let s = path.project(c.center());
+                            g.cell_lanes.entry(*c).or_default().push((id, s));
+                        }
+                    }
+                    ids.push(id);
+                }
+                if *mode == LaneMode::Car {
+                    for w in ids.windows(2) {
+                        g.lanes[w[0] as usize].left = Some(w[1]);
+                        g.lanes[w[1] as usize].right = Some(w[0]);
+                    }
+                }
+                out.groups.insert((*mode, *fwd), ids);
+            }
+            // Pair sidewalk lanes (same strip, both directions) by curb order.
+            if let (Some(f), Some(b)) = (order.get(&(LaneMode::Pedestrian, true)), order.get(&(LaneMode::Pedestrian, false))) {
+                let (fi, bi) = (out.get(LaneMode::Pedestrian, true).to_vec(), out.get(LaneMode::Pedestrian, false).to_vec());
+                for (k, &fk) in f.iter().enumerate() {
+                    if let Some(kb) = b.iter().position(|&x| specs[x].strip == specs[fk].strip)
+                        && k < fi.len()
+                        && kb < bi.len()
+                    {
+                        out.sidewalks.push((offset(&specs[fk]), fi[k], bi[kb]));
                     }
                 }
             }
-            seg_lanes.insert(sid, entry);
+            // Parking spots every 6 m along parking strips.
+            for &pi in &parking {
+                let mut s = drive_range.0 + 3.0;
+                while s < drive_range.1 - 3.0 {
+                    let (p, d) = sample_line(&sg.line, s);
+                    let sec = geom.section_at(net, cat, sid, d);
+                    if let Some(st) = sec.strips.get(pi) {
+                        let off = (st.left + st.right) * 0.5;
+                        let fwd = off < 0.0;
+                        let dir = if fwd { d } else { -d };
+                        g.parking.push(ParkingSpot {
+                            segment: sid,
+                            pos: (p + d.perp() * off).extend(net.elevation_at(sid, s, sg.length)),
+                            dir: dir.extend(0.0),
+                        });
+                    }
+                    s += 6.0;
+                }
+            }
+            seg_lanes.insert(sid, out);
         }
         // Map junction-area cells to the lanes of their legs too, so lots there can connect.
         for jg in geom.nodes.values() {
@@ -195,9 +384,11 @@ impl LaneGraph {
                 }
                 let mut v = vec![];
                 for leg in &jg.legs {
-                    let (f, b) = &seg_lanes[&leg.seg];
-                    for &l in f.iter().chain(b) {
-                        v.push((l, g.lanes[l as usize].path.project(c.center())));
+                    let sl = &seg_lanes[&leg.seg];
+                    for &l in sl.get(LaneMode::Car, true).iter().chain(sl.get(LaneMode::Car, false)) {
+                        if g.lanes[l as usize].restriction == LaneRestriction::None {
+                            v.push((l, g.lanes[l as usize].path.project(c.center())));
+                        }
                     }
                 }
                 if !v.is_empty() {
@@ -206,111 +397,199 @@ impl LaneGraph {
             }
         }
 
-        // Connectors.
         for (&nid, jg) in &geom.nodes {
-            let ends: Vec<EndLanes> = jg
-                .legs
+            g.build_node(nid, jg, &seg_lanes);
+        }
+        g
+    }
+
+    fn connect(&mut self, ji: u32, from: LaneId, to: LaneId, turn: Arrows, shape: ConnShape) -> LaneId {
+        let (p0, d0) = {
+            let p = &self.lanes[from as usize].path;
+            (*p.points.last().unwrap(), p.sample(p.length()).1)
+        };
+        let (p3, d3) = {
+            let p = &self.lanes[to as usize].path;
+            (p.points[0], p.sample(0.0).1)
+        };
+        let pts: Vec<Vec3> = match shape {
+            ConnShape::Curve(k) => {
+                let k = k.unwrap_or(p0.distance(p3) * 0.4);
+                (0..=10).map(|t| cubic(p0, p0 + d0 * k, p3 - d3 * k, p3, t as f32 / 10.0)).collect()
+            }
+            ConnShape::Crossing(out) => {
+                // Step off the curb onto the crosswalk, cross, step back up.
+                let down = Vec3::Z * CURB_HEIGHT;
+                vec![p0, p0 + out - down, p3 + out - down, p3]
+            }
+        };
+        let from_lane = &self.lanes[from as usize];
+        let dot = d0.truncate().normalize_or_zero().dot(d3.truncate().normalize_or_zero());
+        let speed = match from_lane.mode {
+            LaneMode::Pedestrian => from_lane.speed_limit,
+            _ if dot > 0.95 => from_lane.speed_limit,
+            _ => from_lane.speed_limit.min(6.0 + 5.0 * dot.max(0.0)),
+        };
+        let id = self.lanes.len() as LaneId;
+        let (mode, restriction) = (from_lane.mode, from_lane.restriction);
+        self.lanes.push(Lane {
+            kind: LaneKind::Connector { junction: ji, from, to, turn },
+            mode,
+            restriction,
+            path: Polyline::new(pts),
+            speed_limit: speed,
+            next: vec![to],
+            end_junction: None,
+            end_leg: 0,
+            left: None,
+            right: None,
+        });
+        self.lanes[from as usize].next.push(id);
+        id
+    }
+
+    fn build_node(&mut self, nid: NodeId, jg: &JunctionGeom, seg_lanes: &BTreeMap<SegmentId, SegLanes>) {
+        let ji = self.junctions.len() as u32;
+        let n = jg.legs.len();
+        let ends = |mode: LaneMode| -> Vec<(Vec<LaneId>, Vec<LaneId>)> {
+            jg.legs
                 .iter()
                 .map(|leg| {
-                    let (f, b) = &seg_lanes[&leg.seg];
-                    // At `a`, backward lanes arrive and forward lanes leave; at `b` the reverse.
-                    let (incoming, outgoing) = if leg.at_a { (b.clone(), f.clone()) } else { (f.clone(), b.clone()) };
-                    EndLanes { incoming, outgoing, dir: leg.dir }
+                    let (i, o) = seg_lanes[&leg.seg].at_end(mode, leg.at_a);
+                    (i.to_vec(), o.to_vec())
                 })
-                .collect();
-            match jg.kind {
-                NodeKind::Pass => {
-                    for (i, e) in ends.iter().enumerate() {
-                        let o = &ends[1 - i];
-                        for (k, &lin) in e.incoming.iter().enumerate() {
-                            if o.outgoing.is_empty() {
-                                continue;
-                            }
-                            let lout = o.outgoing[k.min(o.outgoing.len() - 1)];
-                            g.lanes[lin as usize].next.push(lout);
-                        }
+                .collect()
+        };
+        let mut junction = Junction {
+            node: nid,
+            pos: jg.center,
+            control: jg.control.control,
+            legs: vec![],
+            signal: jg.control.signal.clone(),
+            connectors: vec![],
+            conn_leg: vec![],
+            conflicts: vec![],
+            other: vec![],
+        };
+
+        // Cars.
+        let car = ends(LaneMode::Car);
+        if jg.kind == NodeKind::Pass {
+            for i in 0..2 {
+                let (ins, outs) = (&car[i].0, &car[1 - i].1);
+                for (k, &lin) in ins.iter().enumerate() {
+                    if let Some(&lout) = outs.get(k.min(outs.len().saturating_sub(1))) {
+                        self.lanes[lin as usize].next.push(lout);
                     }
                 }
-                NodeKind::DeadEnd | NodeKind::Junction => {
-                    let ji = g.junctions.len() as u32;
-                    let mut conns = vec![];
-                    for (i, e) in ends.iter().enumerate() {
-                        let in_dir = -e.dir; // travel direction arriving
-                        for (j, o) in ends.iter().enumerate() {
-                            if o.outgoing.is_empty() || e.incoming.is_empty() {
-                                continue;
-                            }
-                            let u_turn = i == j;
-                            if u_turn && jg.kind != NodeKind::DeadEnd {
-                                continue;
-                            }
-                            let turn = in_dir.angle_to(o.dir).to_degrees();
-                            let (k_in, k_out) = (e.incoming.len(), o.outgoing.len());
-                            let pairs: Vec<(usize, usize)> = if u_turn {
-                                (0..k_in.min(k_out)).map(|k| (k, k)).collect()
-                            } else if turn.abs() <= 50.0 {
-                                (0..k_in).map(|k| (k, k.min(k_out - 1))).collect()
-                            } else if turn < 0.0 {
-                                vec![(0, 0)] // right turn: curb lane to curb lane
-                            } else if turn.abs() < 150.0 {
-                                vec![(k_in - 1, k_out - 1)] // left turn: inner lane to inner lane
-                            } else {
-                                vec![]
-                            };
-                            for (a, b) in pairs {
-                                let (lin, lout) = (e.incoming[a], o.outgoing[b]);
-                                let (p0, d0) = {
-                                    let p = &g.lanes[lin as usize].path;
-                                    (*p.points.last().unwrap(), p.sample(p.length()).1)
-                                };
-                                let (p3, d3) = {
-                                    let p = &g.lanes[lout as usize].path;
-                                    (p.points[0], p.sample(0.0).1)
-                                };
-                                let k = if u_turn { 7.0 } else { p0.distance(p3) * 0.4 };
-                                let pts: Vec<Vec3> =
-                                    (0..=10).map(|t| cubic(p0, p0 + d0 * k, p3 - d3 * k, p3, t as f32 / 10.0)).collect();
-                                let dot = d0.truncate().normalize_or_zero().dot(d3.truncate().normalize_or_zero());
-                                let speed = if dot > 0.95 {
-                                    g.lanes[lin as usize].speed_limit
-                                } else {
-                                    6.0 + 5.0 * dot.max(0.0)
-                                };
-                                let id = g.lanes.len() as LaneId;
-                                g.lanes.push(Lane {
-                                    kind: LaneKind::Connector { junction: ji, from: lin, to: lout },
-                                    path: Polyline::new(pts),
-                                    speed_limit: speed,
-                                    next: vec![lout],
-                                    end_junction: None,
-                                });
-                                g.lanes[lin as usize].next.push(id);
-                                g.lanes[lin as usize].end_junction = Some(ji);
-                                conns.push(id);
-                            }
-                        }
+            }
+        } else {
+            for (i, leg) in jg.legs.iter().enumerate() {
+                let ins = &car[i].0;
+                junction.legs.push(JunctionLeg { control: leg.control, incoming: ins.clone(), arrows: leg.arrows.clone() });
+                for (j, other) in jg.legs.iter().enumerate() {
+                    let outs = &car[j].1;
+                    if ins.is_empty() || outs.is_empty() {
+                        continue;
                     }
-                    let mut conflicts = vec![vec![]; conns.len()];
-                    for a in 0..conns.len() {
-                        for b in (a + 1)..conns.len() {
-                            let (LaneKind::Connector { from: fa, to: ta, .. }, LaneKind::Connector { from: fb, to: tb, .. }) =
-                                (&g.lanes[conns[a] as usize].kind, &g.lanes[conns[b] as usize].kind)
-                            else {
-                                unreachable!()
-                            };
-                            let conflict = fa != fb
-                                && (ta == tb || polylines_cross(&g.lanes[conns[a] as usize].path, &g.lanes[conns[b] as usize].path));
-                            if conflict {
-                                conflicts[a].push(b as u16);
-                                conflicts[b].push(a as u16);
-                            }
+                    let k_out = outs.len();
+                    let pairs: Vec<(usize, usize, Arrows)> = if jg.kind == NodeKind::DeadEnd {
+                        (0..ins.len().min(k_out)).map(|k| (k, k, UTURN)).collect()
+                    } else {
+                        let mv = rules::movement(-leg.dir, other.dir, i == j);
+                        let with: Vec<usize> =
+                            (0..ins.len()).filter(|&k| leg.arrows.get(k).is_some_and(|a| a & mv != 0)).collect();
+                        match mv {
+                            STRAIGHT => with.iter().map(|&k| (k, k.min(k_out - 1), mv)).collect(),
+                            RIGHT => with.iter().enumerate().map(|(r, &k)| (k, r.min(k_out - 1), mv)).collect(),
+                            _ => with.iter().rev().enumerate().map(|(r, &k)| (k, k_out - 1 - r.min(k_out - 1), mv)).collect(),
                         }
+                    };
+                    for (a, b, turn) in pairs {
+                        let k = if turn == UTURN { Some(7.0) } else { None };
+                        let id = self.connect(ji, ins[a], outs[b], turn, ConnShape::Curve(k));
+                        let lin = &mut self.lanes[ins[a] as usize];
+                        lin.end_junction = Some(ji);
+                        lin.end_leg = i as u8;
+                        junction.connectors.push(id);
+                        junction.conn_leg.push(i as u8);
                     }
-                    g.junctions.push(Junction { node: nid, pos: jg.center, connectors: conns, conflicts });
                 }
             }
         }
-        g
+        let conns = &junction.connectors;
+        let mut conflicts = vec![vec![]; conns.len()];
+        for a in 0..conns.len() {
+            for b in (a + 1)..conns.len() {
+                let (LaneKind::Connector { from: fa, to: ta, .. }, LaneKind::Connector { from: fb, to: tb, .. }) =
+                    (&self.lanes[conns[a] as usize].kind, &self.lanes[conns[b] as usize].kind)
+                else {
+                    unreachable!()
+                };
+                let conflict = fa != fb
+                    && (ta == tb || polylines_cross(&self.lanes[conns[a] as usize].path, &self.lanes[conns[b] as usize].path));
+                if conflict {
+                    conflicts[a].push(b as u16);
+                    conflicts[b].push(a as u16);
+                }
+            }
+        }
+        junction.conflicts = conflicts;
+
+        // Bikes and trams: lane 0 to lane 0 of every other leg (trams: no sharp turns).
+        for mode in [LaneMode::Bike, LaneMode::Tram] {
+            let e = ends(mode);
+            for i in 0..n {
+                for j in 0..n {
+                    let (Some(&lin), Some(&lout)) = (e[i].0.first(), e[j].1.first()) else {
+                        continue;
+                    };
+                    let mv = rules::movement(-jg.legs[i].dir, jg.legs[j].dir, i == j);
+                    let ok = match jg.kind {
+                        NodeKind::DeadEnd => mode == LaneMode::Bike,
+                        NodeKind::Pass => i != j,
+                        NodeKind::Junction => mv != UTURN && (mode == LaneMode::Bike || jg.legs[i].dir.dot(jg.legs[j].dir) < 0.1),
+                    };
+                    if ok {
+                        let id = self.connect(ji, lin, lout, 0, ConnShape::Curve(None));
+                        junction.other.push(id);
+                    }
+                }
+            }
+        }
+
+        // Pedestrians: around each corner (leg i's left sidewalk to leg i+1's
+        // right one) and across legs with a crosswalk.
+        let side = |i: usize, left: bool| -> Option<(LaneId, LaneId)> {
+            let leg = &jg.legs[i];
+            let sl = &seg_lanes[&leg.seg];
+            // Offsets are relative to a → b; looking away from the node at `b` the sides swap.
+            let want_positive = left == leg.at_a;
+            let pick =
+                sl.sidewalks.iter().filter(|e| (e.0 > 0.0) == want_positive).max_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))?;
+            let (fwd, back) = (pick.1, pick.2);
+            // (arriving at node, leaving node)
+            Some(if leg.at_a { (back, fwd) } else { (fwd, back) })
+        };
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if let (Some(l), Some(r)) = (side(i, true), side(j, false))
+                && (n > 1 || jg.kind == NodeKind::DeadEnd)
+            {
+                junction.other.push(self.connect(ji, l.0, r.1, 0, ConnShape::Curve(Some(1.0))));
+                junction.other.push(self.connect(ji, r.0, l.1, 0, ConnShape::Curve(Some(1.0))));
+            }
+            if jg.legs[i].crosswalk
+                && let (Some(l), Some(r)) = (side(i, true), side(i, false))
+            {
+                let out = (jg.legs[i].dir * 2.0).extend(0.0);
+                junction.other.push(self.connect(ji, l.0, r.1, 0, ConnShape::Crossing(out)));
+                junction.other.push(self.connect(ji, r.0, l.1, 0, ConnShape::Crossing(out)));
+            }
+        }
+        if !junction.connectors.is_empty() || !junction.other.is_empty() || jg.kind != NodeKind::Pass {
+            self.junctions.push(junction);
+        }
     }
 
     pub fn lane(&self, id: LaneId) -> &Lane {
@@ -321,12 +600,50 @@ impl LaneGraph {
         self.cell_lanes.get(&c).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    /// Segment lanes at `c` or any of its 8 neighbours.
+    /// Car lanes at `c` or any of its 8 neighbours.
     pub fn lanes_near(&self, c: Cell) -> Vec<(LaneId, f32)> {
         let mut v: Vec<(LaneId, f32)> = Dir8::ALL.iter().flat_map(|d| self.lanes_at(c.step(*d)).iter().copied()).collect();
         v.extend_from_slice(self.lanes_at(c));
         v
     }
+
+    fn seg_key(&self, id: LaneId) -> Option<SegLaneKey> {
+        let l = &self.lanes[id as usize];
+        match l.kind {
+            LaneKind::Segment { segment, forward, index } => Some((segment, l.mode, forward, index)),
+            LaneKind::Connector { .. } => None,
+        }
+    }
+
+    /// Id-independent key of a lane.
+    pub fn key(&self, id: LaneId) -> LaneKey {
+        match self.lanes[id as usize].kind {
+            LaneKind::Segment { .. } => LaneKey::Seg(self.seg_key(id).expect("segment lane")),
+            LaneKind::Connector { junction, from, to, .. } => LaneKey::Conn(
+                self.junctions[junction as usize].node,
+                self.seg_key(from).expect("connectors join segment lanes"),
+                self.seg_key(to).expect("connectors join segment lanes"),
+            ),
+        }
+    }
+
+    /// Key → id for every lane.
+    pub fn key_index(&self) -> BTreeMap<LaneKey, LaneId> {
+        (0..self.lanes.len() as LaneId).map(|id| (self.key(id), id)).collect()
+    }
+
+    /// Junction at a node, if it has one.
+    pub fn junction_at(&self, node: NodeId) -> Option<&Junction> {
+        self.junctions.iter().find(|j| j.node == node)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConnShape {
+    /// Cubic curve with this tangent length (default: 40 % of the chord).
+    Curve(Option<f32>),
+    /// Crosswalk: offset along the leg from the sidewalk ends.
+    Crossing(Vec3),
 }
 
 #[cfg(test)]
@@ -334,6 +651,7 @@ mod tests {
     use super::*;
     use crate::lattice::HalfPos;
     use crate::network::{Piece, Shape};
+    use crate::rules::Arrows;
 
     #[test]
     fn crossroads_connectors() {
@@ -341,8 +659,10 @@ mod tests {
         let street = cat.preset_id("street").unwrap();
         let mut net = RoadNetwork::new();
         let flat = |_: Vec2| 5.0;
-        net.add_pieces(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], street, flat).unwrap();
-        net.add_pieces(&[Piece { a: HalfPos::new(21, 1), b: HalfPos::new(21, 41), shape: Shape::Straight }], street, flat).unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(1, 21), b: HalfPos::new(41, 21), shape: Shape::Straight }], street, flat)
+            .unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(21, 1), b: HalfPos::new(21, 41), shape: Shape::Straight }], street, flat)
+            .unwrap();
         let geom = NetworkGeometry::build(&net, &cat);
         let g = LaneGraph::build(&net, &cat, &geom);
         let center = g.junctions.iter().find(|j| j.pos.truncate().distance(HalfPos::new(21, 21).world()) < 0.1).unwrap();
@@ -351,7 +671,14 @@ mod tests {
         assert!(center.conflicts.iter().any(|c| !c.is_empty()));
         // Dead ends have U-turns, so every segment lane continues.
         for l in &g.lanes {
-            assert!(!l.next.is_empty(), "lane {:?} is a dead end", l.kind);
+            assert!(
+                !l.next.is_empty(),
+                "lane {:?} {:?} {:?}..{:?} is a dead end",
+                l.kind,
+                l.mode,
+                l.path.points.first(),
+                l.path.points.last()
+            );
         }
     }
 
@@ -361,12 +688,101 @@ mod tests {
         let avenue = cat.preset_id("boulevard").unwrap();
         let mut net = RoadNetwork::new();
         let flat = |_: Vec2| 5.0;
-        net.add_pieces(&[Piece { a: HalfPos::new(0, 20), b: HalfPos::new(60, 20), shape: Shape::Straight }], avenue, flat).unwrap();
-        net.add_pieces(&[Piece { a: HalfPos::new(30, 0), b: HalfPos::new(30, 60), shape: Shape::Straight }], avenue, flat).unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(0, 20), b: HalfPos::new(60, 20), shape: Shape::Straight }], avenue, flat)
+            .unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(30, 0), b: HalfPos::new(30, 60), shape: Shape::Straight }], avenue, flat)
+            .unwrap();
         let geom = NetworkGeometry::build(&net, &cat);
         let g = LaneGraph::build(&net, &cat, &geom);
         let j = g.junctions.iter().find(|j| j.connectors.len() > 4).unwrap();
         // 4 legs × (2 straight + 1 left + 1 right) = 16.
         assert_eq!(j.connectors.len(), 16);
+    }
+
+    fn cross(preset: &str, tweak: impl FnOnce(&mut RoadNetwork)) -> (RoadNetwork, NetworkGeometry, LaneGraph) {
+        let cat = RoadCatalog::builtin();
+        let p = cat.preset_id(preset).unwrap();
+        let mut net = RoadNetwork::new();
+        let flat = |_: Vec2| 5.0;
+        net.add_pieces(&[Piece { a: HalfPos::new(0, 20), b: HalfPos::new(60, 20), shape: Shape::Straight }], p, flat).unwrap();
+        net.add_pieces(&[Piece { a: HalfPos::new(30, 0), b: HalfPos::new(30, 60), shape: Shape::Straight }], p, flat).unwrap();
+        tweak(&mut net);
+        let geom = NetworkGeometry::build(&net, &cat);
+        let g = LaneGraph::build(&net, &cat, &geom);
+        (net, geom, g)
+    }
+
+    #[test]
+    fn lane_arrows_drive_connectors() {
+        use crate::rules::{LEFT, RIGHT, STRAIGHT};
+        let center = |net: &RoadNetwork| net.node_at(HalfPos::new(30, 20)).unwrap();
+        let (net, _, g) = cross("boulevard", |_| {});
+        let n = center(&net);
+        let j = g.junction_at(n).unwrap();
+        assert_eq!(j.legs[0].arrows, vec![STRAIGHT | RIGHT, LEFT | STRAIGHT]);
+        // Make the curb lane of the east leg right-only and the inner lane left + straight + right.
+        let (net2, geom2, g2) = cross("boulevard", |net| {
+            let n = center(net);
+            net.rules.edit_leg(n, Dir8::E, |l| {
+                l.lane_arrows.insert(0, RIGHT);
+                l.lane_arrows.insert(1, LEFT | STRAIGHT | RIGHT);
+            });
+        });
+        let n2 = center(&net2);
+        let jg = &geom2.nodes[&n2];
+        let li = jg.legs.iter().position(|l| l.dir8 == Dir8::E).unwrap();
+        assert_eq!(jg.legs[li].arrows, vec![RIGHT, LEFT | STRAIGHT | RIGHT]);
+        let j2 = g2.junction_at(n2).unwrap();
+        let from_east: Vec<(LaneId, Arrows)> = j2
+            .connectors
+            .iter()
+            .zip(&j2.conn_leg)
+            .filter(|(_, l)| **l as usize == li)
+            .map(|(&c, _)| match g2.lane(c).kind {
+                LaneKind::Connector { from, turn, .. } => (from, turn),
+                _ => unreachable!(),
+            })
+            .collect();
+        let curb = j2.legs[li].incoming[0];
+        assert!(from_east.iter().filter(|(f, _)| *f == curb).all(|(_, t)| *t == RIGHT));
+        assert_eq!(from_east.len(), 4, "R from the curb lane, L+S+R from the inner lane");
+        // Overrides survive a split of the leg's segment (keyed by node and direction).
+        let mut net3 = net2.clone();
+        let cat = RoadCatalog::builtin();
+        net3.add_pieces(
+            &[Piece { a: HalfPos::new(50, 0), b: HalfPos::new(50, 40), shape: Shape::Straight }],
+            cat.preset_id("boulevard").unwrap(),
+            |_: Vec2| 5.0,
+        )
+        .unwrap();
+        assert!(net3.rules.leg(n2, Dir8::E).is_some());
+    }
+
+    #[test]
+    fn modes_and_crosswalks() {
+        let (net, _, g) = cross("bike_avenue", |_| {});
+        let count = |g: &LaneGraph, m: LaneMode| g.lanes.iter().filter(|l| l.mode == m && !l.is_connector()).count();
+        assert!(count(&g, LaneMode::Bike) >= 8, "a bike lane each way on 4 legs");
+        assert!(count(&g, LaneMode::Pedestrian) >= 16, "two sidewalks, both directions, on 4 legs");
+        let n = net.node_at(HalfPos::new(30, 20)).unwrap();
+        let crossings = |g: &LaneGraph| {
+            g.junction_at(n)
+                .unwrap()
+                .other
+                .iter()
+                .filter(|&&c| g.lane(c).mode == LaneMode::Pedestrian && g.lane(c).path.points.len() == 4)
+                .count()
+        };
+        assert_eq!(crossings(&g), 8, "a crosswalk each way on each leg");
+        let (_, _, g2) = cross("bike_avenue", |net| {
+            let n = net.node_at(HalfPos::new(30, 20)).unwrap();
+            net.rules.edit_leg(n, Dir8::N, |l| l.crosswalk = Some(false));
+        });
+        assert_eq!(crossings(&g2), 6);
+        let (_, _, g3) = cross("trolley_avenue", |_| {});
+        assert!(count(&g3, LaneMode::Tram) >= 8);
+        assert!(g3.lanes.iter().any(|l| l.mode == LaneMode::Tram && l.is_connector()));
+        let (_, _, g4) = cross("parking_avenue", |_| {});
+        assert!(!g4.parking.is_empty());
     }
 }

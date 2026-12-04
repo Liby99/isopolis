@@ -11,9 +11,9 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use isopolis_sim::geom::{CELL, Cell, hash2};
 use isopolis_sim::network::RoadMaterial;
-use std::collections::BTreeMap;
 use isopolis_sim::traffic::VehicleKind;
 use isopolis_sim::{Building, Revisions, SEA_LEVEL, World, Zone};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -132,14 +132,29 @@ fn setup_scene(
         road_mats: road_materials(&mut mats),
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         building_mats,
-        roof_mat: mats.add(StandardMaterial { base_color: Color::srgb(0.38, 0.38, 0.40), perceptual_roughness: 0.9, ..default() }),
+        roof_mat: mats.add(StandardMaterial {
+            base_color: Color::srgb(0.38, 0.38, 0.40),
+            perceptual_roughness: 0.9,
+            ..default()
+        }),
         car_mesh: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         cabin_mesh: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         vehicle_mats: vehicle_colors
             .iter()
-            .map(|&(r, g, b)| mats.add(StandardMaterial { base_color: Color::srgb(r, g, b), perceptual_roughness: 0.35, metallic: 0.4, ..default() }))
+            .map(|&(r, g, b)| {
+                mats.add(StandardMaterial {
+                    base_color: Color::srgb(r, g, b),
+                    perceptual_roughness: 0.35,
+                    metallic: 0.4,
+                    ..default()
+                })
+            })
             .collect(),
-        glass_mat: mats.add(StandardMaterial { base_color: Color::srgb(0.10, 0.13, 0.18), perceptual_roughness: 0.1, ..default() }),
+        glass_mat: mats.add(StandardMaterial {
+            base_color: Color::srgb(0.10, 0.13, 0.18),
+            perceptual_roughness: 0.1,
+            ..default()
+        }),
     };
 
     // Water plane.
@@ -387,8 +402,7 @@ fn building_transform(world: &World, b: &Building) -> (Transform, Transform) {
         .fold(f32::MAX, f32::min);
     let h = b.height_m();
     let side = CELL - 2.0 * b.inset_m();
-    let body = Transform::from_translation(to_bevy(Vec3::new(c.x, c.y, ground + h * 0.5)))
-        .with_scale(Vec3::new(side, h, side));
+    let body = Transform::from_translation(to_bevy(Vec3::new(c.x, c.y, ground + h * 0.5))).with_scale(Vec3::new(side, h, side));
     // Rooftop unit / parapet block for some texture at a distance.
     let roof_side = side * 0.4;
     let roof = Transform::from_translation(to_bevy(Vec3::new(c.x + side * 0.15, c.y - side * 0.1, ground + h + 1.0)))
@@ -413,10 +427,9 @@ fn sync_buildings(
     // Remove vanished buildings.
     state.buildings.retain(|cell, entry| {
         let keep = world.buildings.contains_key(cell);
-        if !keep
-            && let Some(e) = entry.entity {
-                commands.entity(e).despawn();
-            }
+        if !keep && let Some(e) = entry.entity {
+            commands.entity(e).despawn();
+        }
         keep
     });
     for (cell, b) in &world.buildings {
@@ -466,10 +479,11 @@ fn sync_vehicles(
     for v in &world.traffic.vehicles {
         let (mut p, mut d) = v.pose(lanes);
         if let Some(&(pp, pd)) = interp.prev.get(&v.id)
-            && pp.distance(p) < 12.0 {
-                p = pp.lerp(p, interp.alpha);
-                d = pd.lerp(d, interp.alpha).normalize_or(d);
-            }
+            && pp.distance(p) < 12.0
+        {
+            p = pp.lerp(p, interp.alpha);
+            d = pd.lerp(d, interp.alpha).normalize_or(d);
+        }
         let (w, h, l) = vehicle_dims(v.kind);
         let pos = to_bevy(p + Vec3::Z * (0.45 + h * 0.5 + 0.35));
         let dir = to_bevy(d);

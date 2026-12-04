@@ -71,7 +71,12 @@ impl StripKind {
     pub fn raised(self) -> bool {
         matches!(
             self,
-            StripKind::Sidewalk | StripKind::Planting | StripKind::Trees | StripKind::RaisedMedian | StripKind::GardenMedian | StripKind::Bricks
+            StripKind::Sidewalk
+                | StripKind::Planting
+                | StripKind::Trees
+                | StripKind::RaisedMedian
+                | StripKind::GardenMedian
+                | StripKind::Bricks
         )
     }
 }
@@ -186,7 +191,9 @@ impl RoadCatalog {
     pub fn builtin() -> Arc<RoadCatalog> {
         static CAT: OnceLock<Arc<RoadCatalog>> = OnceLock::new();
         CAT.get_or_init(|| {
-            Arc::new(RoadCatalog::from_ron(include_str!("../../../assets/roads/base_game.ron")).expect("valid base-game road catalog"))
+            Arc::new(
+                RoadCatalog::from_ron(include_str!("../../../assets/roads/base_game.ron")).expect("valid base-game road catalog"),
+            )
         })
         .clone()
     }

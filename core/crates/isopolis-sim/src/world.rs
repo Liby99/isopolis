@@ -5,14 +5,14 @@ use crate::terrain::{SEA_LEVEL, Terrain};
 use crate::zoning::{Building, Zone};
 use isopolis_geom::{Cell, CellRect, Dir8, Rng, StableHasher};
 use isopolis_network::{
-    DragInput, HalfPos, LaneGraph, NetworkGeometry, NetworkError, Piece, RoadCatalog, RoadNetwork, SegmentId,
-    plan_drag,
+    DragInput, HalfPos, LaneGraph, NetworkError, NetworkGeometry, NodeId, Piece, RoadCatalog, RoadNetwork, SegmentId,
+    TrafficRules, plan_drag, rules::ALL_ARROWS,
 };
-use std::collections::BTreeSet;
-use std::sync::Arc;
 use isopolis_traffic::{Traffic, VehicleKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Simulation time step in seconds.
 pub const DT: f32 = 0.1;
@@ -245,16 +245,19 @@ impl World {
         !self.history.is_empty()
     }
 
-    /// Undo the last command or plan. Vehicles are cleared since lanes may change.
+    /// Undo the last command or plan. Vehicles follow their lanes where they still exist.
     pub fn undo(&mut self) -> bool {
-        let Some(s) = self.history.pop() else { return false };
+        let Some(s) = self.history.pop() else {
+            return false;
+        };
         self.terrain = s.terrain;
         self.roads = s.roads;
         self.zones = s.zones;
         self.buildings = s.buildings;
         self.funds = s.funds;
-        self.traffic.clear();
+        let old = std::mem::take(&mut self.lanes);
         self.rebuild_derived();
+        self.traffic.remap(&old, &self.lanes);
         self.rev.terrain += 1;
         self.rev.network += 1;
         self.rev.zones += 1;
@@ -331,7 +334,51 @@ impl World {
             Command::Bulldoze { rect } => self.bulldoze(rect),
             Command::Zone { rect, zone } => self.zone_rect(rect, zone),
             Command::Terraform { center, radius, delta } => self.terraform(center, radius, delta),
+            Command::SetJunctionControl { node, control } => self
+                .configure(node, None, |r, n, _| r.edit_junction(n, |j| std::mem::replace(&mut j.control, control) != control)),
+            Command::SetCrosswalk { node, leg, on } => {
+                self.configure(node, Some(leg), |r, n, d| r.edit_leg(n, d, |l| std::mem::replace(&mut l.crosswalk, on) != on))
+            }
+            Command::SetLaneArrows { node, leg, lane, arrows } => self.configure(node, Some(leg), |r, n, d| {
+                r.edit_leg(n, d, |l| match arrows {
+                    Some(a) => l.lane_arrows.insert(lane, a) != Some(a),
+                    None => l.lane_arrows.remove(&lane).is_some(),
+                })
+            }),
+            Command::SetLegPriority { node, leg, priority } => self.configure(node, Some(leg), |r, n, d| {
+                r.edit_leg(n, d, |l| std::mem::replace(&mut l.priority, priority) != priority)
+            }),
+            Command::SetTurnRestrictions { node, leg, banned } => self.configure(node, Some(leg), |r, n, d| {
+                r.edit_leg(n, d, |l| std::mem::replace(&mut l.banned, banned & ALL_ARROWS) != banned & ALL_ARROWS)
+            }),
         }
+    }
+
+    /// Edit the traffic configuration of a junction (free, undoable).
+    fn configure(
+        &mut self,
+        node: HalfPos,
+        leg: Option<Dir8>,
+        edit: impl FnOnce(&mut TrafficRules, NodeId, Dir8) -> bool,
+    ) -> Result<Outcome, CommandError> {
+        let n = self.roads.node_at(node).ok_or_else(|| CommandError::Invalid("no road junction there".into()))?;
+        let jg = &self.geometry.nodes[&n];
+        if jg.legs.len() < 2 {
+            return Err(CommandError::Invalid("not a junction".into()));
+        }
+        let d = match leg {
+            Some(d) if jg.legs.iter().any(|l| l.dir8 == d) => d,
+            Some(_) => {
+                return Err(CommandError::Invalid("no road leaves the junction in that direction".into()));
+            }
+            None => Dir8::E,
+        };
+        if !edit(&mut self.roads.rules, n, d) {
+            return Err(CommandError::NoEffect);
+        }
+        self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
+        self.on_network_changed();
+        Ok(Outcome { cost: 0, cells_changed: 0 })
     }
 
     /// Plan a road drag against the current world without applying it.
@@ -496,7 +543,9 @@ impl World {
             let (w, h) = (self.config.width as i32, self.config.height as i32);
             let mut near: BTreeMap<(i32, i32), (f32, f32)> = BTreeMap::new(); // corner → (dist m, road z)
             for &(x, y) in &touched {
-                let Some(&z) = targets.get(&(x, y)) else { continue };
+                let Some(&z) = targets.get(&(x, y)) else {
+                    continue;
+                };
                 for dy in -REACH..=REACH {
                     for dx in -REACH..=REACH {
                         let k = (x + dx, y + dy);
@@ -560,9 +609,8 @@ impl World {
             for id in doomed {
                 self.roads.remove_segment(id);
             }
-            self.rebuild_network();
-            self.traffic.clear();
-            self.rev.network += 1;
+            self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
+            self.on_network_changed();
         }
         Ok(Outcome { cost, cells_changed: changed })
     }
@@ -629,10 +677,10 @@ impl World {
         Ok(CellRect { min, max })
     }
 
-    /// Geometry is already current; rebuild lanes and drop vehicles.
+    /// Geometry is already current; rebuild lanes and carry vehicles over.
     fn on_network_changed(&mut self) {
-        self.traffic.clear();
-        self.lanes = LaneGraph::build(&self.roads, &self.catalog, &self.geometry);
+        let old = std::mem::replace(&mut self.lanes, LaneGraph::build(&self.roads, &self.catalog, &self.geometry));
+        self.traffic.remap(&old, &self.lanes);
         self.rev.network += 1;
     }
 
@@ -774,9 +822,10 @@ impl World {
         // Skip anything the terrain rejects (steep/underwater) — this is a demo.
         for cmd in plan {
             if let Err(e) = w.apply(&cmd)
-                && std::env::var_os("ISOPOLIS_DEBUG_DEMO").is_some() {
-                    eprintln!("demo: {cmd:?} failed: {e}");
-                }
+                && std::env::var_os("ISOPOLIS_DEBUG_DEMO").is_some()
+            {
+                eprintln!("demo: {cmd:?} failed: {e}");
+            }
         }
         w.history.clear();
         w.grow_fast(400);
@@ -853,7 +902,10 @@ mod tests {
         let w = World::demo(small());
         let h0 = w.state_hash();
         let report = w
-            .preview(&[Command::Zone { rect: CellRect::from_corners(Cell::new(30, 30), Cell::new(34, 34)), zone: Zone::Industrial }], 300)
+            .preview(
+                &[Command::Zone { rect: CellRect::from_corners(Cell::new(30, 30), Cell::new(34, 34)), zone: Zone::Industrial }],
+                300,
+            )
             .unwrap();
         assert_eq!(report.ticks, 300);
         assert_eq!(w.state_hash(), h0);
@@ -861,7 +913,8 @@ mod tests {
 
     #[test]
     fn commands_roundtrip_through_ron() {
-        let cmd = Command::BuildRoad { from: HalfPos::new(1, 2), to: HalfPos::new(5, 6), preset: "boulevard".into(), curve: Some(2) };
+        let cmd =
+            Command::BuildRoad { from: HalfPos::new(1, 2), to: HalfPos::new(5, 6), preset: "boulevard".into(), curve: Some(2) };
         let s = ron::to_string(&cmd).unwrap();
         assert_eq!(ron::from_str::<Command>(&s).unwrap(), cmd);
     }
@@ -907,5 +960,50 @@ mod tests {
         let n = w.roads.segment_count();
         w.apply(&Command::Bulldoze { rect: CellRect::from_corners(Cell::new(30, 35), Cell::new(30, 38)) }).unwrap();
         assert!(w.roads.segment_count() < n);
+    }
+
+    #[test]
+    fn junction_configuration_keeps_traffic() {
+        use isopolis_network::JunctionControl;
+        use isopolis_network::rules::{LEFT, STRAIGHT};
+        let mut w = World::demo(small());
+        for _ in 0..600 {
+            w.step();
+        }
+        // The busiest junction with 4 legs.
+        let (node, jg) = w
+            .geometry
+            .nodes
+            .iter()
+            .find(|(_, j)| j.legs.len() == 4 && j.control.control != JunctionControl::Signals)
+            .expect("a crossroads");
+        let (node, jg) = (&node.clone(), jg.clone());
+        let pos = w.roads.node(*node).pos;
+        let leg = jg.legs[0].dir8;
+        let before = w.traffic.len();
+        assert!(before > 0);
+        let cmd = Command::SetJunctionControl { node: pos, control: Some(JunctionControl::Signals) };
+        w.apply(&cmd).unwrap();
+        assert_eq!(w.apply(&cmd), Err(CommandError::NoEffect));
+        assert_eq!(w.geometry.nodes[node].control.control, JunctionControl::Signals);
+        assert_eq!(w.traffic.len(), before, "configuration changes keep vehicles");
+        // Crosswalk off, lane arrows, all undoable.
+        w.apply(&Command::SetCrosswalk { node: pos, leg, on: Some(false) }).unwrap();
+        assert!(!w.geometry.nodes[node].legs.iter().find(|l| l.dir8 == leg).unwrap().crosswalk);
+        w.apply(&Command::SetLaneArrows { node: pos, leg, lane: 0, arrows: Some(LEFT | STRAIGHT) }).unwrap();
+        let l = w.geometry.nodes[node].legs.iter().find(|l| l.dir8 == leg).unwrap();
+        assert_eq!(l.arrows[0] & (LEFT | STRAIGHT), l.arrows[0]);
+        assert!(jg.legs.len() == 4);
+        for _ in 0..200 {
+            w.step();
+        }
+        while w.undo() {}
+        assert!(w.roads.rules.junctions.is_empty());
+        assert_ne!(w.geometry.nodes[node].control.control, JunctionControl::Signals);
+        // Not a junction.
+        assert!(matches!(
+            w.apply(&Command::SetJunctionControl { node: HalfPos::new(1, 1), control: None }),
+            Err(CommandError::Invalid(_))
+        ));
     }
 }

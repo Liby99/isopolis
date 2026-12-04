@@ -102,6 +102,19 @@ Slot = Lane { dir: Forward | Backward, width, kind: General }
 - **Junction connectors:** created from each incoming lane to each outgoing lane allowed by the **lane arrows** and **turn restrictions**. Defaults are derived from geometry (rightmost lane: right + straight, leftmost lane: left + straight, middle lanes: straight). Configuration overrides them per lane.
 - Conflict sets are computed from connector geometry, as today. Signals and priority rules come from configuration.
 - **Incremental rebuild:** editing a segment rebuilds only that segment, its two end junctions and their lanes. Lane ids stay stable elsewhere, so vehicles are not cleared.
+  - *Status:* the graph is still rebuilt whole, but every lane has an id-independent key (segment, mode, direction, index; connectors by node and the two lanes they join). Vehicles are carried over by key and re-routed when their path changed, so edits no longer clear traffic.
+
+**Implemented (milestone 2):**
+
+- Modes: car lanes from lane slots; bike lanes from bike strips; two tram tracks from a tram strip; pedestrian paths (both directions) along edge sidewalks; parking spots every 6 m along parking strips. Car lanes of one direction know their left/right neighbours for lane changes.
+- Connectors: car connectors follow the resolved arrows (straight lanes map index to index; right turns from the curb out; left turns and U-turns from the inside out). Bikes connect bike lane to bike lane, trams avoid sharp turns. Pedestrians walk around each corner and across legs that have a crosswalk.
+- Default junction control (overridable):
+  - 2 legs (bend, preset change): uncontrolled;
+  - 3+ legs, at least three of them with 4+ lanes: signals (opposite legs share a phase; 18 s green, 3 s amber, 1.5 s all-red);
+  - equal roads: a T stops its stem, a crossroads gets an all-way stop;
+  - mixed roads: the busiest road has priority, the others stop.
+- Traffic behaviour: priority legs go when the junction box is clear; yield legs need a 4.5 s gap in conflicting priority traffic; stop legs first come to a full stop; all-way stops go in stopping order; signals let one phase go, with left turns yielding to oncoming traffic and amber only for drivers too close to stop. Routes may step to a neighbouring lane; the vehicle moves over when the gap allows, or waits at the end of its lane.
+- Markings follow the configuration: solid stop lines for stop and signals, yield teeth for yield, none for priority; lane arrows on multi-lane approaches and wherever arrows were changed.
 
 ## 7. Traffic configuration (TM:PE-style)
 
@@ -120,6 +133,8 @@ Stored per segment end, lane or junction as **overrides on top of defaults**. Wi
 | Parking allowed / time-of-day rules | Parking zone |
 
 Only a subset is editable in the first milestones (crosswalks, junction control, lane arrows). The data model holds all of it from the start.
+
+Junction settings are keyed by node and the 8-direction of the leg, not by segment id, so they survive when a new road splits a leg. Segment settings are copied to both halves of a split. Settings of removed nodes and segments are dropped. Commands: `SetJunctionControl`, `SetCrosswalk`, `SetLaneArrows`, `SetLegPriority`, `SetTurnRestrictions` (free, undoable).
 
 ## 8. Props
 

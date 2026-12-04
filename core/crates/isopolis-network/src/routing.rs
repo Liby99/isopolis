@@ -5,10 +5,19 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 const MAX_SPEED: f32 = 17.0;
+/// Extra cost (s) of a lane change.
+pub const LANE_CHANGE_COST: f32 = 4.0;
 
-/// Shortest-time route from lane `from` to lane `to`, inclusive of both.
-/// Deterministic: ties are broken by lane id.
+/// Shortest-time route from lane `from` to lane `to`, inclusive of both, over
+/// any lane. See [`route_with`].
 pub fn route(g: &LaneGraph, from: LaneId, to: LaneId) -> Option<Vec<LaneId>> {
+    route_with(g, from, to, |_| true)
+}
+
+/// Shortest-time route over lanes accepted by `allow`. Consecutive route
+/// entries are either `next` links or lane changes to a sibling lane (which
+/// replaces the rest of the current lane). Deterministic: ties are broken by lane id.
+pub fn route_with(g: &LaneGraph, from: LaneId, to: LaneId, allow: impl Fn(&crate::Lane) -> bool) -> Option<Vec<LaneId>> {
     let n = g.lanes.len();
     if from as usize >= n || to as usize >= n {
         return None;
@@ -37,9 +46,15 @@ pub fn route(g: &LaneGraph, from: LaneId, to: LaneId) -> Option<Vec<LaneId>> {
         }
         let lane = g.lane(l);
         let g_here = best[l as usize];
-        for &nx in &lane.next {
+        let time = |x: &crate::Lane| x.length() / x.speed_limit.max(1.0);
+        let changes = lane.left.into_iter().chain(lane.right).map(|nx| (nx, g_here - time(lane) + LANE_CHANGE_COST));
+        let follows = lane.next.iter().map(|&nx| (nx, g_here));
+        for (nx, base) in follows.chain(changes) {
             let next = g.lane(nx);
-            let cost = g_here + next.length() / next.speed_limit.max(1.0);
+            if !allow(next) {
+                continue;
+            }
+            let cost = base + time(next);
             if cost < best[nx as usize] {
                 best[nx as usize] = cost;
                 prev[nx as usize] = l;
@@ -64,8 +79,10 @@ mod tests {
         let mut net = RoadNetwork::new();
         let flat = |_: Vec2| 5.0;
         for i in [1, 13, 25] {
-            net.add_pieces(&[Piece { a: HalfPos::new(1, i), b: HalfPos::new(25, i), shape: Shape::Straight }], street, flat).unwrap();
-            net.add_pieces(&[Piece { a: HalfPos::new(i, 1), b: HalfPos::new(i, 25), shape: Shape::Straight }], street, flat).unwrap();
+            net.add_pieces(&[Piece { a: HalfPos::new(1, i), b: HalfPos::new(25, i), shape: Shape::Straight }], street, flat)
+                .unwrap();
+            net.add_pieces(&[Piece { a: HalfPos::new(i, 1), b: HalfPos::new(i, 25), shape: Shape::Straight }], street, flat)
+                .unwrap();
         }
         let geom = NetworkGeometry::build(&net, &cat);
         let g = LaneGraph::build(&net, &cat, &geom);
@@ -75,7 +92,7 @@ mod tests {
         assert_eq!(path[0], from);
         assert_eq!(*path.last().unwrap(), to);
         for w in path.windows(2) {
-            assert!(g.lane(w[0]).next.contains(&w[1]));
+            assert!(g.lane(w[0]).next.contains(&w[1]) || g.lane(w[0]).is_sibling(w[1]));
         }
     }
 }

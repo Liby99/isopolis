@@ -4,6 +4,7 @@
 //! Controls are listed in the on-screen help and in `core/README.md`.
 
 mod camera;
+mod props;
 mod scene;
 mod tools;
 
@@ -34,28 +35,19 @@ fn main() {
     let world = World::demo(WorldConfig::default());
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Isopolis — prototype".into(),
-                resolution: (1600, 1000).into(),
-                ..default()
-            }),
+            primary_window: Some(Window { title: "Isopolis — prototype".into(), resolution: (1600, 1000).into(), ..default() }),
             ..default()
         }))
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .insert_resource(Sim { world, paused: false, speed: 2.0, accumulator: 0.0 })
-        .add_plugins((camera::CameraPlugin, scene::ScenePlugin, tools::ToolsPlugin))
+        .add_plugins((camera::CameraPlugin, scene::ScenePlugin, tools::ToolsPlugin, props::PropsPlugin))
         .add_systems(Update, step_sim.before(scene::SceneSet))
         .add_systems(Update, autoshot.run_if(|| std::env::var_os("ISOPOLIS_SHOTS").is_some()))
         .run();
 }
 
 /// Scripted screenshots for automated visual checks: `ISOPOLIS_SHOTS=<dir> cargo run`.
-fn autoshot(
-    mut commands: Commands,
-    mut frame: Local<u32>,
-    mut cam: ResMut<camera::IsoCamera>,
-    mut exit: MessageWriter<AppExit>,
-) {
+fn autoshot(mut commands: Commands, mut frame: Local<u32>, mut cam: ResMut<camera::IsoCamera>, mut exit: MessageWriter<AppExit>) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
     let dir = std::env::var("ISOPOLIS_SHOTS").unwrap_or_default();
     *frame += 1;

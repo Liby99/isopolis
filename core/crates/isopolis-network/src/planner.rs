@@ -1,10 +1,10 @@
 //! Turn a drag gesture into road pieces: straight runs, a 45° bend, or a
 //! smooth curve. Never produces staircase zig-zags.
 
+use crate::NetworkError;
 use crate::catalog::{CURVE_RADII_CELLS, PresetId, RoadCatalog};
 use crate::lattice::{HalfPos, on_centerline, snap};
 use crate::network::{Piece, RoadNetwork, Shape, curve_end};
-use crate::NetworkError;
 use glam::Vec2;
 use isopolis_geom::{CELL, Dir8};
 use serde::{Deserialize, Serialize};
@@ -158,10 +158,20 @@ mod tests {
         let cat = RoadCatalog::builtin();
         let street = cat.preset_id("street").unwrap();
         let net = RoadNetwork::new();
-        let p = plan_drag(&net, &cat, &DragInput { start: Vec2::new(24.0, 24.0), end: Vec2::new(200.0, 30.0), preset: street, curve: None }).unwrap();
+        let p = plan_drag(
+            &net,
+            &cat,
+            &DragInput { start: Vec2::new(24.0, 24.0), end: Vec2::new(200.0, 30.0), preset: street, curve: None },
+        )
+        .unwrap();
         assert_eq!(p.len(), 1);
         assert!(on_centerline(p[0].a, 1, Dir8::E));
-        let p = plan_drag(&net, &cat, &DragInput { start: Vec2::new(24.0, 24.0), end: Vec2::new(300.0, 120.0), preset: street, curve: None }).unwrap();
+        let p = plan_drag(
+            &net,
+            &cat,
+            &DragInput { start: Vec2::new(24.0, 24.0), end: Vec2::new(300.0, 120.0), preset: street, curve: None },
+        )
+        .unwrap();
         assert_eq!(p.len(), 2);
         let (d0, _) = p[0].a.dir_to(p[0].b).unwrap();
         let (d1, _) = p[1].a.dir_to(p[1].b).unwrap();

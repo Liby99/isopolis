@@ -14,14 +14,16 @@ pub mod lattice;
 pub mod network;
 pub mod planner;
 mod routing;
+pub mod rules;
 
 pub use catalog::{PresetId, RoadCatalog};
 pub use geometry::{NetworkGeometry, RoadMaterial, RoadMesh};
-pub use lanes::{Junction, Lane, LaneGraph, LaneId, LaneKind, Polyline};
+pub use lanes::{Junction, JunctionLeg, Lane, LaneGraph, LaneId, LaneKey, LaneKind, LaneMode, ParkingSpot, Polyline};
 pub use lattice::HalfPos;
 pub use network::{NodeId, Piece, RoadNetwork, SegmentId, Shape};
 pub use planner::{DragInput, plan_drag};
-pub use routing::route;
+pub use routing::{LANE_CHANGE_COST, route, route_with};
+pub use rules::{Arrows, JunctionControl, LegControl, Light, TrafficRules};
 
 use isopolis_geom::Cell;
 use serde::{Deserialize, Serialize};

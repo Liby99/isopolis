@@ -4,9 +4,12 @@ use crate::camera::{IsoCamera, MainCamera};
 use crate::{Sim, to_bevy, to_sim2};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
+use isopolis_sim::geom::Dir8;
 use isopolis_sim::geom::{CELL, Cell, CellRect};
+use isopolis_sim::network::geometry::NodeKind;
 use isopolis_sim::network::network::shape_centerline;
-use isopolis_sim::network::{HalfPos, PresetId, RoadCatalog};
+use isopolis_sim::network::rules::{self, UTURN};
+use isopolis_sim::network::{Arrows, HalfPos, JunctionControl, NodeId, PresetId, RoadCatalog};
 use isopolis_sim::{Command, RoadPlan, World, Zone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +21,8 @@ pub enum Tool {
     Bulldoze,
     Raise,
     Lower,
+    /// Traffic rules at junctions: control, crosswalks, lane arrows.
+    Junction,
 }
 
 /// Presets of a given base width, in catalog order.
@@ -38,6 +43,7 @@ impl Tool {
             Tool::Bulldoze => "Bulldoze",
             Tool::Raise => "Raise terrain",
             Tool::Lower => "Lower terrain",
+            Tool::Junction => "Junction rules",
         }
     }
 }
@@ -90,6 +96,7 @@ const HELP: &str = "\
 [1] Road, 1 cell wide (press again to cycle)  [2] Road, 2 cells wide (cycle)  [C] Curves on/off  [V] Curve size
 [3] Residential  [4] Commercial  [5] Office  [6] Industrial  [7] De-zone
 [8] Bulldoze  [9] Raise  [0] Lower  [Esc] Inspect   — drag with left mouse to apply
+[J] Junction rules: click = cycle control, Shift+click = cycle lane arrows, Alt+click = crosswalk, Backspace = reset
 [Q/E] Rotate view  [WASD / right-drag] Pan  [Scroll / +-] Zoom
 [Space] Pause  [ [ / ] ] Sim speed  [Cmd/Ctrl+Z] Undo  [H] Help";
 
@@ -116,6 +123,7 @@ fn select_tool(keys: Res<ButtonInput<KeyCode>>, mut ts: ResMut<ToolState>, mut s
         (KeyCode::Digit8, Tool::Bulldoze),
         (KeyCode::Digit9, Tool::Raise),
         (KeyCode::Digit0, Tool::Lower),
+        (KeyCode::KeyJ, Tool::Junction),
         (KeyCode::Escape, Tool::Inspect),
     ];
     for (k, t) in map {
@@ -170,8 +178,12 @@ fn pick(
     ts.hover = None;
     ts.hover_world = None;
     let (camera, cam_tf) = *camera;
-    let Some(cursor) = window.cursor_position() else { return };
-    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else { return };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else {
+        return;
+    };
     let terrain = &sim.world.terrain;
     let h = |p: Vec3| p.y - terrain.height_at(to_sim2(p)).max(isopolis_sim::SEA_LEVEL);
     let dir = *ray.direction;
@@ -207,6 +219,7 @@ fn pick(
 fn use_tool(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     mut ts: ResMut<ToolState>,
     mut sim: ResMut<Sim>,
 ) {
@@ -218,6 +231,42 @@ fn use_tool(
     };
     let world = &mut sim.world;
     match ts.tool {
+        Tool::Junction => {
+            let Some(hw) = ts.hover_world else { return };
+            let Some(t) = junction_target(world, hw) else {
+                return;
+            };
+            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            let cmds: Vec<Command> = if keys.just_pressed(KeyCode::Backspace) {
+                junction_reset(world, &t)
+            } else if !mouse.just_pressed(MouseButton::Left) {
+                vec![]
+            } else if alt {
+                vec![Command::SetCrosswalk { node: t.pos, leg: t.leg, on: Some(!t.crosswalk) }]
+            } else if shift {
+                match t.lane {
+                    Some((lane, cur, allowed)) => {
+                        vec![Command::SetLaneArrows {
+                            node: t.pos,
+                            leg: t.leg,
+                            lane,
+                            arrows: next_arrows(cur, allowed, t.custom_arrow),
+                        }]
+                    }
+                    None => vec![],
+                }
+            } else {
+                let i = t.control_cfg.map(|c| JunctionControl::ALL.iter().position(|x| *x == c).unwrap() + 1).unwrap_or(0);
+                vec![Command::SetJunctionControl { node: t.pos, control: JunctionControl::ALL.get(i).copied() }]
+            };
+            if !cmds.is_empty() {
+                ts.message = match world.apply_plan(&cmds) {
+                    Ok(_) => junction_summary(world, &t),
+                    Err((_, e)) => format!("Cannot change junction: {e}"),
+                };
+            }
+        }
         Tool::Inspect => {
             if mouse.just_pressed(MouseButton::Left) {
                 let b = world.buildings.get(&hover);
@@ -273,18 +322,142 @@ fn use_tool(
                 ts.drag_start = Some(hover);
             }
             if mouse.just_released(MouseButton::Left)
-                && let Some(start) = ts.drag_start.take() {
-                    let cmd = match tool {
-                        Tool::Zone(zone) => Command::Zone { rect: CellRect::from_corners(start, hover), zone },
-                        _ => Command::Bulldoze { rect: CellRect::from_corners(start, hover) },
-                    };
-                    ts.message = match world.apply(&cmd) {
-                        Ok(o) => format!("{}: {} cells, -${}", tool.label(), o.cells_changed, o.cost),
-                        Err(e) => format!("Cannot do that: {e}"),
-                    };
-                }
+                && let Some(start) = ts.drag_start.take()
+            {
+                let cmd = match tool {
+                    Tool::Zone(zone) => Command::Zone { rect: CellRect::from_corners(start, hover), zone },
+                    _ => Command::Bulldoze { rect: CellRect::from_corners(start, hover) },
+                };
+                ts.message = match world.apply(&cmd) {
+                    Ok(o) => format!("{}: {} cells, -${}", tool.label(), o.cells_changed, o.cost),
+                    Err(e) => format!("Cannot do that: {e}"),
+                };
+            }
         }
     }
+}
+
+/// The junction (and leg, lane) under the cursor.
+struct JunctionTarget {
+    node: NodeId,
+    pos: HalfPos,
+    leg: Dir8,
+    crosswalk: bool,
+    control_cfg: Option<JunctionControl>,
+    /// (lane index from the curb, current arrows, arrows it may get)
+    lane: Option<(u8, Arrows, Arrows)>,
+    custom_arrow: bool,
+}
+
+fn junction_target(world: &World, hw: Vec2) -> Option<JunctionTarget> {
+    let geom = world.road_geometry();
+    let (node, jg) = geom
+        .nodes
+        .iter()
+        .filter(|(_, j)| j.legs.len() >= 2 && j.kind == NodeKind::Junction)
+        .map(|(n, j)| (n, j, j.center.truncate().distance(hw)))
+        .filter(|(_, j, d)| *d < j.legs.iter().map(|l| l.lane_trim + 8.0).fold(12.0, f32::max))
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(n, j, _)| (*n, j))?;
+    let rel = hw - jg.center.truncate();
+    let li = (0..jg.legs.len()).max_by(|&a, &b| jg.legs[a].dir.dot(rel).total_cmp(&jg.legs[b].dir.dot(rel)))?;
+    let leg = &jg.legs[li];
+    let cfg = world.roads.rules.junction(node);
+    let leg_cfg = world.roads.rules.leg(node, leg.dir8);
+    // Arriving lanes sit on the arriving driver's right: `dir.perp()` side, curb lane outermost.
+    let lateral = rel.dot(leg.dir.perp());
+    let lane = (leg.lanes_in > 0 && lateral > 0.0).then(|| {
+        // Junction legs in the lane graph share the geometry's order.
+        let k = match world.lanes().junction_at(node).and_then(|j| j.legs.get(li)) {
+            Some(l) => l
+                .incoming
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let d = |id: u32| world.lanes().lane(id).path.points.last().unwrap().truncate().distance(hw);
+                    d(*a.1).total_cmp(&d(*b.1))
+                })
+                .map(|(k, _)| k)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let allowed = leg.available | if leg.lanes_out > 0 { UTURN } else { 0 };
+        (k as u8, leg.arrows.get(k).copied().unwrap_or(0), allowed)
+    });
+    let custom_arrow = lane.is_some_and(|(k, ..)| leg_cfg.is_some_and(|c| c.lane_arrows.contains_key(&k)));
+    Some(JunctionTarget {
+        node,
+        pos: world.roads.node(node).pos,
+        leg: leg.dir8,
+        crosswalk: leg.crosswalk,
+        control_cfg: cfg.and_then(|c| c.control),
+        lane,
+        custom_arrow,
+    })
+}
+
+/// Next arrow set in a fixed order of useful combinations; after the last, back to the default.
+fn next_arrows(cur: Arrows, allowed: Arrows, custom: bool) -> Option<Arrows> {
+    const ORDER: [Arrows; 9] = [
+        rules::LEFT,
+        rules::LEFT | rules::STRAIGHT,
+        rules::STRAIGHT,
+        rules::STRAIGHT | rules::RIGHT,
+        rules::RIGHT,
+        rules::LEFT | rules::RIGHT,
+        rules::LEFT | rules::STRAIGHT | rules::RIGHT,
+        rules::LEFT | UTURN,
+        UTURN,
+    ];
+    let options: Vec<Arrows> = ORDER.iter().copied().filter(|a| a & !allowed == 0).collect();
+    let i = options.iter().position(|a| *a == cur);
+    match i {
+        Some(i) if i + 1 < options.len() => Some(options[i + 1]),
+        Some(_) if custom => None,
+        Some(_) => options.first().copied(),
+        None => options.first().copied(),
+    }
+}
+
+fn junction_reset(world: &World, t: &JunctionTarget) -> Vec<Command> {
+    let mut v = vec![];
+    if t.control_cfg.is_some() {
+        v.push(Command::SetJunctionControl { node: t.pos, control: None });
+    }
+    if let Some(cfg) = world.roads.rules.junction(t.node) {
+        for (&d, leg) in &cfg.legs {
+            let leg_dir = Dir8::from_index(d);
+            if leg.crosswalk.is_some() {
+                v.push(Command::SetCrosswalk { node: t.pos, leg: leg_dir, on: None });
+            }
+            if leg.priority.is_some() {
+                v.push(Command::SetLegPriority { node: t.pos, leg: leg_dir, priority: None });
+            }
+            if leg.banned != 0 {
+                v.push(Command::SetTurnRestrictions { node: t.pos, leg: leg_dir, banned: 0 });
+            }
+            for &lane in leg.lane_arrows.keys() {
+                v.push(Command::SetLaneArrows { node: t.pos, leg: leg_dir, lane, arrows: None });
+            }
+        }
+    }
+    v
+}
+
+fn junction_summary(world: &World, t: &JunctionTarget) -> String {
+    let Some(jg) = world.road_geometry().nodes.get(&t.node) else {
+        return String::new();
+    };
+    let custom = if world.roads.rules.junction(t.node).is_some() { "custom" } else { "default" };
+    let legs: Vec<String> = jg
+        .legs
+        .iter()
+        .map(|l| {
+            let arrows: Vec<String> = l.arrows.iter().map(|a| rules::arrows_label(*a)).collect();
+            format!("{:?}: {:?}{} [{}]", l.dir8, l.control, if l.crosswalk { " +crosswalk" } else { "" }, arrows.join(" | "))
+        })
+        .collect();
+    format!("Junction: {} ({custom})\n  {}", jg.control.control.name(), legs.join("\n  "))
 }
 
 fn selected_preset(world: &World, ts: &ToolState, width: u8) -> PresetId {
@@ -335,7 +508,11 @@ fn draw_preview(mut gizmos: Gizmos, ts: Res<ToolState>, sim: Res<Sim>) {
             if let Some(hw) = ts.hover_world {
                 let p = HalfPos::round(hw).world();
                 let c = to_bevy(Vec3::new(p.x, p.y, t.height_at(p).max(0.0) + 1.5));
-                gizmos.circle(Isometry3d::new(c, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 3.0, Color::srgb(0.3, 0.9, 1.0));
+                gizmos.circle(
+                    Isometry3d::new(c, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                    3.0,
+                    Color::srgb(0.3, 0.9, 1.0),
+                );
             }
             let _ = center(hover);
         }
@@ -352,8 +529,28 @@ fn draw_preview(mut gizmos: Gizmos, ts: Res<ToolState>, sim: Res<Sim>) {
         (Tool::Bulldoze, Some(start)) => {
             cell_outline(&mut gizmos, &sim, CellRect::from_corners(start, hover), Color::srgb(1.0, 0.3, 0.2));
         }
+        (Tool::Junction, _) => {
+            let Some(hw) = ts.hover_world else { return };
+            let Some(tg) = junction_target(&sim.world, hw) else {
+                return;
+            };
+            let jg = &sim.world.road_geometry().nodes[&tg.node];
+            let up = |p: Vec2| to_bevy(p.extend(jg.center.z + 1.0));
+            let c = jg.center.truncate();
+            let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            gizmos.circle(Isometry3d::new(up(c), flat), 6.0, Color::srgb(1.0, 0.85, 0.2));
+            for l in &jg.legs {
+                let color = if l.dir8 == tg.leg { Color::srgb(1.0, 0.85, 0.2) } else { Color::srgb(0.6, 0.6, 0.6) };
+                gizmos.line(up(c + l.dir * 6.0), up(c + l.dir * (l.lane_trim + 4.0)), color);
+            }
+        }
         (Tool::Raise | Tool::Lower, _) => {
-            cell_outline(&mut gizmos, &sim, CellRect::from_corners(Cell::new(hover.x - 3, hover.y - 3), Cell::new(hover.x + 3, hover.y + 3)), Color::srgb(1.0, 0.8, 0.4));
+            cell_outline(
+                &mut gizmos,
+                &sim,
+                CellRect::from_corners(Cell::new(hover.x - 3, hover.y - 3), Cell::new(hover.x + 3, hover.y + 3)),
+                Color::srgb(1.0, 0.8, 0.4),
+            );
         }
         _ => cell_outline(&mut gizmos, &sim, CellRect::from_corners(hover, hover), Color::WHITE),
     }
@@ -367,10 +564,7 @@ fn update_hud(
     mut hud: Single<&mut Text, With<Hud>>,
 ) {
     let w = &sim.world;
-    let fps = diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|d| d.smoothed())
-        .unwrap_or(0.0);
+    let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let tod = w.time_of_day() * 24.0;
     let speed = if sim.paused { "paused".to_string() } else { format!("{}x", sim.speed) };
     hud.0 = format!(
@@ -415,6 +609,13 @@ fn tool_label(w: &World, ts: &ToolState) -> String {
             };
             format!("{} (width {width}, {curve}){plan}", p.name)
         }
+        Tool::Junction => match ts.hover_world.and_then(|hw| junction_target(w, hw)) {
+            Some(t) => {
+                let lane = t.lane.map(|(k, a, _)| format!("   lane {k}: {}", rules::arrows_label(a))).unwrap_or_default();
+                format!("Junction rules — {} ({:?} leg){lane}", w.road_geometry().nodes[&t.node].control.control.name(), t.leg)
+            }
+            None => "Junction rules — hover a junction".into(),
+        },
         t => t.label().into(),
     }
 }
