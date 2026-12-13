@@ -9,7 +9,7 @@ use isopolis_network::{
     DragInput, HalfPos, LaneGraph, ManualProp, NetworkError, NetworkGeometry, NodeId, Piece, PropInstance, RoadCatalog,
     RoadNetwork, SegmentId, TrafficRules, build_props,
     catalog::LaneDir,
-    geometry::CURB_HEIGHT,
+    geometry::{CURB_HEIGHT, GeometryChange},
     plan_drag,
     rules::{ALL_ARROWS, LaneRestriction, SegmentConfig, prune_overrides},
 };
@@ -82,6 +82,10 @@ pub struct World {
     catalog: Arc<RoadCatalog>,
     #[serde(skip)]
     geometry: NetworkGeometry,
+    /// The network the derived road state (geometry, lanes, props) was built
+    /// from; edits are diffed against it to rebuild only what changed.
+    #[serde(skip)]
+    built: RoadNetwork,
     #[serde(skip)]
     lanes: LaneGraph,
     #[serde(skip)]
@@ -113,6 +117,7 @@ impl World {
             history: vec![],
             catalog: RoadCatalog::builtin(),
             geometry: NetworkGeometry::default(),
+            built: RoadNetwork::new(),
             lanes: LaneGraph::default(),
             props: vec![],
             homes: vec![],
@@ -219,6 +224,7 @@ impl World {
         self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
         self.lanes = LaneGraph::build(&self.roads, &self.catalog, &self.geometry);
         self.props = build_props(&self.roads, &self.catalog, &self.geometry);
+        self.built = self.roads.clone();
     }
 
     fn rebuild_census(&mut self) {
@@ -269,11 +275,9 @@ impl World {
         self.zones = s.zones;
         self.buildings = s.buildings;
         self.funds = s.funds;
-        let old = std::mem::take(&mut self.lanes);
-        self.rebuild_derived();
-        self.traffic.remap(&old, &self.lanes);
+        self.on_network_changed();
+        self.rebuild_census();
         self.rev.terrain += 1;
-        self.rev.network += 1;
         self.rev.zones += 1;
         self.rev.buildings += 1;
         true
@@ -457,7 +461,6 @@ impl World {
         if !self.roads.rules.edit_segment(sid, |c| edit(c, pid, fwd)) {
             return Err(CommandError::NoEffect);
         }
-        self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
         self.on_network_changed();
         Ok(Outcome::default())
     }
@@ -534,7 +537,6 @@ impl World {
         if !edit(&mut self.roads.rules, n, d) {
             return Err(CommandError::NoEffect);
         }
-        self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
         self.on_network_changed();
         Ok(Outcome::default())
     }
@@ -586,11 +588,14 @@ impl World {
                 affected.extend(net.node_segments(n).iter().copied());
             }
         }
-        let mut geom = NetworkGeometry::build(&net, cat);
+        // Geometry of the staged network, updated from the current one.
+        let mut geom = self.geometry.clone();
+        let mut change = geom.update(&self.built, &net, cat);
         // Overrides that no longer fit the upgraded roads are dropped (with notices).
+        let before = net.clone();
         let notices = prune_overrides(&mut net, cat, &geom);
         if !notices.is_empty() {
-            geom = NetworkGeometry::build(&net, cat);
+            change.merge(geom.update(&before, &net, cat));
         }
         let mut cells: BTreeSet<Cell> = BTreeSet::new();
         let base = cat.base_of(pid);
@@ -648,7 +653,7 @@ impl World {
                 }
             }
         }
-        Ok(StagedRoad { pieces, net, geom, new_ids, cells, cost, error, notices })
+        Ok(StagedRoad { pieces, net, geom, change, new_ids, cells, cost, error, notices })
     }
 
     fn build_road(&mut self, from: HalfPos, to: HalfPos, preset: &str, curve: Option<u8>) -> Result<Outcome, CommandError> {
@@ -670,9 +675,10 @@ impl World {
         }
         self.roads = st.net;
         self.geometry = st.geom;
+        let change = st.change;
         self.grade_terrain(&st.cells, true);
         self.rebuild_census();
-        self.on_network_changed();
+        self.network_changed_with(change);
         Ok(Outcome { cost: st.cost, cells_changed: st.cells.len() as u32, notices: st.notices })
     }
 
@@ -776,7 +782,6 @@ impl World {
             for id in doomed {
                 self.roads.remove_segment(id);
             }
-            self.geometry = NetworkGeometry::build(&self.roads, &self.catalog);
             self.on_network_changed();
         } else if props_gone {
             self.props = build_props(&self.roads, &self.catalog, &self.geometry);
@@ -847,11 +852,21 @@ impl World {
         Ok(CellRect { min, max })
     }
 
-    /// Geometry is already current; rebuild lanes and carry vehicles over.
+    /// `self.roads` changed: bring geometry, lanes and props up to date,
+    /// rebuilding only what the edit touched, and carry vehicles over.
     fn on_network_changed(&mut self) {
-        let old = std::mem::replace(&mut self.lanes, LaneGraph::build(&self.roads, &self.catalog, &self.geometry));
+        let change = self.geometry.update(&self.built, &self.roads, &self.catalog);
+        self.network_changed_with(change);
+    }
+
+    /// Like [`on_network_changed`](Self::on_network_changed), with the geometry
+    /// already updated (`change` says what it recomputed).
+    fn network_changed_with(&mut self, change: GeometryChange) {
+        let lanes = LaneGraph::rebuild(&self.lanes, &self.roads, &self.catalog, &self.geometry, &change);
+        let old = std::mem::replace(&mut self.lanes, lanes);
         self.traffic.remap(&old, &self.lanes);
         self.props = build_props(&self.roads, &self.catalog, &self.geometry);
+        self.built = self.roads.clone();
         self.rev.network += 1;
     }
 
@@ -960,6 +975,60 @@ impl World {
     // ------------------------------------------------------------------ demo
 
     /// A small starter town in the middle of the map, built entirely through commands.
+    /// A flat, empty-lot grid city for stress tests: `lines` × `lines` roads 6
+    /// cells apart, every 4th a boulevard, the rest streets.
+    pub fn grid_city(lines: u32, max_vehicles: usize) -> Self {
+        let size = 6 * lines + 8;
+        let mut w = World::new(WorldConfig { width: size, height: size, seed: 1, starting_funds: 1 << 40, max_vehicles });
+        w.terrain = Terrain::flat(size, size, 20.0);
+        let (street, avenue) = (w.catalog.preset_id("street").unwrap(), w.catalog.preset_id("boulevard").unwrap());
+        let span = 12 * (lines as i32 - 1) + 2;
+        for i in 0..lines as i32 {
+            let wide = i % 4 == 0;
+            // Width-2 roads on even half-coordinates, width-1 on odd ones.
+            let c = 12 * i + if wide { 2 } else { 1 };
+            let (lo, hi) = if wide { (2, span + 2) } else { (1, span + 1) };
+            let p = |a: (i32, i32), b: (i32, i32)| Piece {
+                a: HalfPos::new(a.0, a.1),
+                b: HalfPos::new(b.0, b.1),
+                shape: isopolis_network::Shape::Straight,
+            };
+            let preset = if wide { avenue } else { street };
+            w.roads.add_pieces(&[p((lo, c), (hi, c))], preset, |_: Vec2| 20.0).expect("grid road");
+            w.roads.add_pieces(&[p((c, lo), (c, hi))], preset, |_: Vec2| 20.0).expect("grid road");
+        }
+        w.rebuild_derived();
+        w
+    }
+
+    /// Spawn up to `n` random trips between car lanes (stress tests; no zoning needed).
+    pub fn spawn_random_trips(&mut self, n: usize) -> usize {
+        let cars: Vec<isopolis_network::LaneId> = (0..self.lanes.lanes.len() as isopolis_network::LaneId)
+            .filter(|&l| {
+                let lane = self.lanes.lane(l);
+                !lane.is_connector() && lane.mode == isopolis_network::LaneMode::Car
+            })
+            .collect();
+        if cars.is_empty() {
+            return 0;
+        }
+        let mut spawned = 0;
+        for _ in 0..n {
+            if self.traffic.len() >= self.config.max_vehicles {
+                break;
+            }
+            let a = cars[self.rng.below(cars.len() as u64) as usize];
+            let b = cars[self.rng.below(cars.len() as u64) as usize];
+            let s = self.lanes.lane(a).length() * self.rng.f32();
+            let variant = self.rng.below(256) as u8;
+            let desire = self.rng.range_f32(0.8, 1.05);
+            if self.traffic.try_spawn(&self.lanes, a, s, b, VehicleKind::Car, variant, desire).is_some() {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
     pub fn demo(config: WorldConfig) -> Self {
         let mut w = World::new(config);
         let (cx, cy) = (w.config.width as i32 / 2, w.config.height as i32 / 2);
@@ -1009,6 +1078,8 @@ struct StagedRoad {
     pieces: Vec<Piece>,
     net: RoadNetwork,
     geom: NetworkGeometry,
+    /// What `geom` recomputed relative to the world's current geometry.
+    change: GeometryChange,
     #[allow(dead_code)]
     new_ids: Vec<SegmentId>,
     cells: Vec<Cell>,
@@ -1240,5 +1311,71 @@ mod tests {
         w.undo();
         w.undo();
         assert_eq!(w.props().len(), n);
+    }
+
+    /// Incrementally maintained road state equals a full rebuild.
+    fn assert_derived_fresh(w: &World) {
+        let geom = NetworkGeometry::build(&w.roads, &w.catalog);
+        assert!(w.geometry == geom, "geometry differs from a full rebuild");
+        let lanes = LaneGraph::build(&w.roads, &w.catalog, &geom);
+        assert_eq!(ron::to_string(&w.lanes).unwrap(), ron::to_string(&lanes).unwrap(), "lanes differ from a full rebuild");
+        assert_eq!(w.props, build_props(&w.roads, &w.catalog, &geom));
+    }
+
+    #[test]
+    fn incremental_edits_match_full_rebuild() {
+        let mut w = flat_world();
+        let road = |a: (i32, i32), b: (i32, i32), preset: &str, curve| Command::BuildRoad {
+            from: HalfPos::new(a.0, a.1),
+            to: HalfPos::new(b.0, b.1),
+            preset: preset.into(),
+            curve,
+        };
+        for (a, b) in [((21, 41), (101, 41)), ((21, 81), (101, 81)), ((61, 21), (61, 101)), ((21, 21), (21, 101))] {
+            w.apply(&road(a, b, "street", None)).unwrap();
+            assert_derived_fresh(&w);
+        }
+        // Some traffic to carry across edits.
+        let g = w.lanes.clone();
+        let cars: Vec<isopolis_network::LaneId> = (0..g.lanes.len() as isopolis_network::LaneId)
+            .filter(|&l| !g.lane(l).is_connector() && g.lane(l).mode == isopolis_network::LaneMode::Car)
+            .collect();
+        for k in 0..cars.len() {
+            let (a, b) = (cars[k], cars[(k * 7 + 3) % cars.len()]);
+            w.traffic.try_spawn(&g, a, 5.0, b, VehicleKind::Car, 0, 1.0);
+        }
+        for _ in 0..50 {
+            w.step();
+        }
+        let n0 = w.traffic.len();
+        assert!(n0 > 5);
+        let cmds = [
+            road((20, 120), (120, 120), "boulevard", None),
+            road((131, 141), (171, 181), "street", Some(2)),
+            Command::SetSpeedLimit { from: HalfPos::new(21, 41), to: HalfPos::new(61, 41), kmh: Some(30) },
+            Command::SetJunctionControl { node: HalfPos::new(61, 41), control: Some(isopolis_network::JunctionControl::Signals) },
+            Command::SetZoneContents {
+                from: HalfPos::new(61, 41),
+                to: HalfPos::new(101, 41),
+                zone: 0,
+                fill: Some("verge".into()),
+            },
+            road((21, 81), (101, 81), "one_way", None),
+            Command::Bulldoze { rect: CellRect::from_corners(Cell::new(30, 20), Cell::new(31, 20)) },
+        ];
+        for (k, cmd) in cmds.iter().enumerate() {
+            let n = w.traffic.len();
+            w.apply(cmd).unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+            assert_derived_fresh(&w);
+            // Edits that remove no lanes keep every vehicle.
+            if k < 5 {
+                assert_eq!(w.traffic.len(), n, "{cmd:?} kept vehicles");
+            }
+            w.step();
+        }
+        while w.undo() {
+            assert_derived_fresh(&w);
+            w.step();
+        }
     }
 }

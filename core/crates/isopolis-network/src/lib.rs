@@ -24,7 +24,7 @@ pub use lattice::HalfPos;
 pub use network::{NodeId, Piece, RoadNetwork, SegmentId, Shape};
 pub use planner::{DragInput, plan_drag};
 pub use props::{ManualProp, PropInstance, build_props};
-pub use routing::{LANE_CHANGE_COST, route, route_with};
+pub use routing::{EXPANDED as ROUTE_EXPANSIONS, LANE_CHANGE_COST, RoadGraph, route, route_with};
 pub use rules::{Arrows, JunctionControl, LegControl, Light, TrafficRules};
 
 use isopolis_geom::Cell;

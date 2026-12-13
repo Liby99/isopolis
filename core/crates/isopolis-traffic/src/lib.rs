@@ -31,8 +31,27 @@ const REQUEST_DIST: f32 = 25.0;
 const MAX_WAIT: f32 = 90.0;
 /// Range in which vehicles approaching a junction are seen by others.
 const LOOKOUT: f32 = 60.0;
-/// A yielding vehicle needs conflicting priority traffic to be this far away (s).
+/// A yielding vehicle needs conflicting priority traffic to be this far away (s)…
 const YIELD_GAP: f32 = 4.5;
+/// …shrinking with its wait to this fraction (impatience), after `IMPATIENCE` s.
+const MIN_GAP_FRACTION: f32 = 0.35;
+const IMPATIENCE: f32 = 40.0;
+/// After waiting this long (s) at a stop or yield line, priority traffic lets the vehicle in.
+const COURTESY_WAIT: f32 = 60.0;
+/// Left turners waiting at the line may still clear the junction this long (s)
+/// after their light turns red, when nothing conflicting is reserved.
+const LEFT_CLEARANCE: f64 = 8.0;
+
+/// Whether a left or U-turn waiting at the line may still go at time `t` under
+/// `program` although its light is red (it turned red less than `LEFT_CLEARANCE` ago).
+pub fn left_may_clear(program: &isopolis_network::rules::SignalProgram, leg: u8, t: f64) -> bool {
+    program.light(leg, t) == Light::Red && program.light(leg, t - LEFT_CLEARANCE) != Light::Red
+}
+
+/// Gap (s) a driver accepts after waiting `waited` s at the line.
+fn accepted_gap(waited: f32) -> f32 {
+    YIELD_GAP * (1.0 - waited / IMPATIENCE * (1.0 - MIN_GAP_FRACTION)).max(MIN_GAP_FRACTION)
+}
 /// Duration of the visual lane-change blend (s).
 const CHANGE_TIME: f32 = 2.0;
 
@@ -134,7 +153,20 @@ pub struct Traffic {
     /// Reservation count per lane (non-zero only for connectors).
     reservations: Vec<u16>,
     pub stats: TrafficStats,
+    /// Wall-clock time (ms) spent per step phase since the last reset (benchmarks only).
+    #[serde(skip)]
+    profile: [f64; PHASES.len()],
+    /// Vehicles per lane as left by the last step, plus later spawns (valid while `occ_ok`).
+    #[serde(skip)]
+    occ: Vec<Vec<usize>>,
+    #[serde(skip)]
+    occ_ok: bool,
+    /// Lanes that received spawns since the last step (need re-sorting).
+    #[serde(skip)]
+    occ_dirty: Vec<LaneId>,
 }
+
+const PHASES: [&str; 5] = ["lanechg", "occ", "row", "accel", "move"];
 
 fn idm(v: f32, v0: f32, gap: f32, dv: f32) -> f32 {
     let s_star = S0 + (v * T_HEADWAY + v * dv / (2.0 * (A_MAX * B_COMF).sqrt())).max(0.0);
@@ -146,6 +178,21 @@ fn idm(v: f32, v0: f32, gap: f32, dv: f32) -> f32 {
 impl Traffic {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Accumulated wall-clock milliseconds per step phase.
+    pub fn profile(&self) -> Vec<(&'static str, f64)> {
+        PHASES.iter().copied().zip(self.profile.iter().copied()).collect()
+    }
+
+    pub fn reset_profile(&mut self) {
+        self.profile = Default::default();
+    }
+
+    fn lap(&mut self, phase: usize, since: &mut std::time::Instant) {
+        let now = std::time::Instant::now();
+        self.profile[phase] += (now - *since).as_secs_f64() * 1e3;
+        *since = now;
     }
 
     pub fn len(&self) -> usize {
@@ -160,6 +207,22 @@ impl Traffic {
     pub fn clear(&mut self) {
         self.vehicles.clear();
         self.reservations.clear();
+        self.occ_ok = false;
+    }
+
+    /// The per-lane occupancy, reusing the cache left by the last step if still valid.
+    fn take_occ(&mut self, g: &LaneGraph) -> Vec<Vec<usize>> {
+        if !self.occ_ok || self.occ.len() != g.lanes.len() {
+            self.occ_dirty.clear();
+            return self.lane_occupancy(g);
+        }
+        self.occ_ok = false;
+        let mut occ = std::mem::take(&mut self.occ);
+        let vs = &self.vehicles;
+        for l in self.occ_dirty.drain(..) {
+            occ[l as usize].sort_by(|&a, &b| vs[a].s.total_cmp(&vs[b].s).then(a.cmp(&b)));
+        }
+        occ
     }
 
     /// Vehicles per lane, sorted by `s` ascending (indices into `self.vehicles`).
@@ -190,20 +253,26 @@ impl Traffic {
         let len = kind.length();
         let s = s.clamp(len, g.lane(from).length().max(len));
         let clearance = |v: &Vehicle| len + v.length() + 4.0;
-        let blocked = self.vehicles.iter().any(|v| {
-            if v.lane() == from {
-                return (v.s - s).abs() < clearance(v);
+        if !self.occ_ok || self.occ.len() != g.lanes.len() || g.prev.len() != g.lanes.len() {
+            self.occ = self.lane_occupancy(g);
+            self.occ_dirty.clear();
+            self.occ_ok = true;
+        }
+        let vs = &self.vehicles;
+        let on = |l: LaneId| self.occ[l as usize].iter().map(|&i| &vs[i]);
+        // Vehicles on `from`, and up to two lanes upstream about to arrive on it.
+        let mut blocked = on(from).any(|v| (v.s - s).abs() < clearance(v));
+        let arriving = |v: &Vehicle, path: &[LaneId], dist: f32| {
+            v.route.get(v.idx + 1..v.idx + 1 + path.len()) == Some(path) && dist - v.s + s < clearance(v) + 10.0
+        };
+        for &p in g.prev.get(from as usize).map_or(&[][..], |v| v.as_slice()) {
+            let lp = g.lane(p).length();
+            blocked = blocked || on(p).any(|v| arriving(v, &[from], lp));
+            for &pp in &g.prev[p as usize] {
+                let lpp = g.lane(pp).length();
+                blocked = blocked || on(pp).any(|v| arriving(v, &[p, from], lpp + lp));
             }
-            // Vehicles up to two lanes upstream that are about to arrive on `from`.
-            let mut dist = g.lane(v.lane()).length() - v.s;
-            for j in (v.idx + 1)..(v.idx + 3).min(v.route.len()) {
-                if v.route[j] == from {
-                    return dist + s < clearance(v) + 10.0;
-                }
-                dist += g.lane(v.route[j]).length();
-            }
-            false
-        });
+        }
         if blocked {
             return None;
         }
@@ -224,6 +293,8 @@ impl Traffic {
             stop_time: 0.0,
             change: None,
         });
+        self.occ[from as usize].push(self.vehicles.len() - 1);
+        self.occ_dirty.push(from);
         self.stats.spawned += 1;
         Some(id)
     }
@@ -237,17 +308,27 @@ impl Traffic {
     /// a vehicle whose route no longer exists is re-routed from its current
     /// lane, or removed if that lane is gone.
     pub fn remap(&mut self, old: &LaneGraph, new: &LaneGraph) {
-        let index = new.key_index();
-        let tr = |l: LaneId| {
-            if (l as usize) < old.lanes.len() { index.get(&old.key(l)).copied() } else { None }
-        };
+        // Old id → new id, computed once per lane. After an incremental rebuild,
+        // reused lanes map directly; only rebuilt ones are matched by key.
+        let incremental = new.rebuilt_from(old);
+        let mut index = None;
+        let map: Vec<LaneId> = (0..old.lanes.len() as LaneId)
+            .map(|l| match new.reused_id(old, l) {
+                Some(n) => n,
+                None => index.get_or_insert_with(|| new.key_index()).get(&old.key(l)).copied().unwrap_or(LaneId::MAX),
+            })
+            .collect();
+        let tr = |l: LaneId| map.get(l as usize).copied().filter(|&n| n != LaneId::MAX);
         let mut kept = Vec::with_capacity(self.vehicles.len());
         for mut v in std::mem::take(&mut self.vehicles) {
             let Some(cur) = tr(v.lane()) else { continue };
             let mapped: Option<Vec<LaneId>> = v.route[v.idx..].iter().map(|&l| tr(l)).collect();
-            let valid = mapped
-                .as_ref()
-                .is_some_and(|r| r.windows(2).all(|w| new.lane(w[0]).next.contains(&w[1]) || new.lane(w[0]).is_sibling(w[1])));
+            // A route over reused lanes only keeps every link it had.
+            let untouched = incremental && v.route[v.idx..].iter().all(|&l| new.reused_id(old, l).is_some());
+            let valid = untouched
+                || mapped.as_ref().is_some_and(|r| {
+                    r.windows(2).all(|w| new.lane(w[0]).next.contains(&w[1]) || new.lane(w[0]).is_sibling(w[1]))
+                });
             let route = if valid {
                 mapped.unwrap()
             } else {
@@ -268,6 +349,7 @@ impl Traffic {
             kept.push(v);
         }
         self.vehicles = kept;
+        self.occ_ok = false;
         self.reservations = vec![0; new.lanes.len()];
         for v in &self.vehicles {
             if let Some(r) = v.reserved {
@@ -297,7 +379,7 @@ impl Traffic {
     }
 
     /// Move vehicles whose route steps to a neighbouring lane, when the gap allows.
-    fn lane_changes(&mut self, g: &LaneGraph, dt: f32) {
+    fn lane_changes(&mut self, g: &LaneGraph, dt: f32, occ: &mut [Vec<usize>]) {
         for v in &mut self.vehicles {
             if let Some((_, t)) = &mut v.change {
                 *t -= dt / CHANGE_TIME;
@@ -306,7 +388,6 @@ impl Traffic {
                 }
             }
         }
-        let mut occ = self.lane_occupancy(g);
         for i in 0..self.vehicles.len() {
             let v = &self.vehicles[i];
             if v.idx + 1 >= v.route.len() {
@@ -387,6 +468,21 @@ impl Traffic {
                 turn,
             });
         }
+        // Approaches grouped by junction: conflicts only exist within one junction.
+        let mut start = vec![0u32; g.junctions.len() + 1];
+        for a in &approaches {
+            start[a.junction as usize + 1] += 1;
+        }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
+        }
+        let mut fill = start.clone();
+        let mut grouped = vec![0usize; approaches.len()];
+        for (i, a) in approaches.iter().enumerate() {
+            grouped[fill[a.junction as usize] as usize] = i;
+            fill[a.junction as usize] += 1;
+        }
+        let at = |j: u32| grouped[start[j as usize] as usize..start[j as usize + 1] as usize].iter().map(|&i| &approaches[i]);
         // Full stops at stop signs.
         for a in &approaches {
             let control = g.junctions[a.junction as usize].legs[a.leg as usize].control;
@@ -409,18 +505,32 @@ impl Traffic {
                 continue;
             }
             let j = &g.junctions[a.junction as usize];
+            let gap = accepted_gap(v.waited);
+            // Priority traffic standing at its line without a reservation (blocked
+            // exit, queued turn) is not coming; reservations keep it from colliding.
+            let coming = |b: &Approach| {
+                let o = &self.vehicles[b.veh];
+                b.eta < gap && (o.v > 1.0 || o.reserved.is_some())
+            };
             let priority_gap = || {
-                !approaches
-                    .iter()
-                    .any(|b| conflicts(a, b) && j.legs[b.leg as usize].control == LegControl::Priority && b.eta < YIELD_GAP)
+                !at(a.junction).any(|b| conflicts(a, b) && j.legs[b.leg as usize].control == LegControl::Priority && coming(b))
             };
             let ok = match j.legs[a.leg as usize].control {
-                LegControl::Priority => true,
+                // Hold back for a vehicle that has waited very long on a minor leg.
+                LegControl::Priority => !at(a.junction).any(|b| {
+                    let o = &self.vehicles[b.veh];
+                    conflicts(a, b)
+                        && o.reserved.is_none()
+                        && o.waited > COURTESY_WAIT
+                        && b.dist < 3.0
+                        && matches!(j.legs[b.leg as usize].control, LegControl::Yield | LegControl::Stop)
+                        && self.can_enter(g, occ, b.conn, o.length())
+                }),
                 LegControl::Yield => priority_gap(),
                 LegControl::Stop if !v.stopped => false,
                 LegControl::Stop if j.control == JunctionControl::AllWayStop => {
                     // Arrival order: wait for conflicting vehicles that stopped first.
-                    !approaches.iter().any(|b| {
+                    !at(a.junction).any(|b| {
                         let o = &self.vehicles[b.veh];
                         conflicts(a, b)
                             && o.stopped
@@ -434,16 +544,32 @@ impl Traffic {
                     Some(Light::Green) | None => {
                         // Turning across oncoming traffic yields to it.
                         a.turn & (LEFT | UTURN) == 0
-                            || !approaches.iter().any(|b| {
+                            || !at(a.junction).any(|b| {
                                 conflicts(a, b)
                                     && b.turn & (STRAIGHT | RIGHT) != 0
-                                    && b.eta < YIELD_GAP
+                                    && b.eta < gap
                                     && matches!(light(b), Some(Light::Green | Light::Amber))
                             })
                     }
-                    // Go on amber only if too close to stop comfortably.
-                    Some(Light::Amber) => a.dist < v.v * v.v / (2.0 * B_COMF) + 1.0,
-                    Some(Light::Red) => false,
+                    // Go on amber only if too close to stop comfortably, or when
+                    // waiting at the line to turn across traffic that now stops.
+                    Some(Light::Amber) => {
+                        a.dist < v.v * v.v / (2.0 * B_COMF) + 1.0
+                            || (a.turn & (LEFT | UTURN) != 0
+                                && a.dist < 3.0
+                                && v.v < 1.0
+                                && !at(a.junction).any(|b| {
+                                    let o = &self.vehicles[b.veh];
+                                    conflicts(a, b) && b.eta < 2.5 && b.dist < o.v * o.v / (2.0 * B_COMF) + 1.0
+                                }))
+                    }
+                    Some(Light::Red) => {
+                        a.turn & (LEFT | UTURN) != 0
+                            && a.dist < 3.0
+                            && v.v < 1.0
+                            && v.waited > 3.0
+                            && j.signal.as_ref().is_some_and(|p| left_may_clear(p, a.leg, self.time))
+                    }
                 },
             };
             if ok && self.can_enter(g, occ, a.conn, v.length()) {
@@ -460,15 +586,25 @@ impl Traffic {
         }
         self.time += dt as f64;
 
-        // 0. Lane changes.
-        self.lane_changes(g, dt);
-        let occ = self.lane_occupancy(g);
+        let mut clock = std::time::Instant::now();
+        let mut occ = self.take_occ(g);
+        self.lap(1, &mut clock);
+        // 0. Lane changes (keep `occ` current).
+        self.lane_changes(g, dt, &mut occ);
+        self.lap(0, &mut clock);
 
         // 1. Right of way at junctions (in id order).
         self.right_of_way(g, &occ);
+        self.lap(2, &mut clock);
 
         // 2. Accelerations from the current state (Jacobi update ⇒ order-independent).
         let mut acc = vec![0.0f32; self.vehicles.len()];
+        let mut rank = vec![0usize; self.vehicles.len()];
+        for list in &occ {
+            for (k, &i) in list.iter().enumerate() {
+                rank[i] = k;
+            }
+        }
         for (i, v) in self.vehicles.iter().enumerate() {
             let lane = g.lane(v.lane());
             let mut v0 = lane.speed_limit * v.desire;
@@ -478,7 +614,7 @@ impl Traffic {
             let changing = v.idx + 1 < v.route.len() && lane.is_sibling(v.route[v.idx + 1]);
             // Leader on the same lane.
             let list = &occ[v.lane() as usize];
-            let pos = list.iter().position(|&k| k == i).expect("vehicle listed");
+            let pos = rank[i];
             if let Some(&k) = list.get(pos + 1) {
                 let l = &self.vehicles[k];
                 gap = l.s - l.length() - v.s;
@@ -524,6 +660,8 @@ impl Traffic {
             }
             acc[i] = idm(v.v, v0, gap, dv);
         }
+
+        self.lap(3, &mut clock);
 
         // 3. Integrate and move across lanes.
         let mut keep = vec![true; self.vehicles.len()];
@@ -575,7 +713,7 @@ impl Traffic {
         // 4. Safety: never let a follower overlap its leader on the same lane
         //    (guards against integration overshoot with large time steps).
         let occ = self.lane_occupancy(g);
-        for list in occ {
+        for list in &occ {
             for w in list.windows(2).rev() {
                 let (lead_rear, lead_v) = {
                     let l = &self.vehicles[w[1]];
@@ -588,6 +726,10 @@ impl Traffic {
                 }
             }
         }
+        // Safety only moves followers back behind their leaders: the order holds.
+        self.occ = occ;
+        self.occ_ok = true;
+        self.lap(4, &mut clock);
     }
 }
 
@@ -667,7 +809,13 @@ mod tests {
                 };
                 let j = &g.junctions[junction as usize];
                 let leg = j.conn_leg[j.local(r).unwrap()];
-                assert_ne!(t.light(g, junction, leg), Some(Light::Red), "entered on red at step {step}: {v:?}");
+                let LaneKind::Connector { turn, .. } = g.lane(r).kind else { unreachable!() };
+                let clearing = turn & (LEFT | UTURN) != 0 && j.signal.as_ref().is_some_and(|p| left_may_clear(p, leg, t.time));
+                assert!(
+                    t.light(g, junction, leg) != Some(Light::Red) || clearing,
+                    "entered on red at step {step} (turn {turn}, light 8 s ago {:?}): {v:?}",
+                    j.signal.as_ref().map(|p| p.light(leg, t.time - LEFT_CLEARANCE))
+                );
             }
             // No two vehicles on the same lane overlap.
             let occ = t.lane_occupancy(g);

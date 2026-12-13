@@ -1,7 +1,7 @@
 //! Derived lane graph built from the road network and its geometry.
 
 use crate::catalog::{LaneDir, RoadCatalog, Section, SectionKind, StripKind, ZoneRole};
-use crate::geometry::{CURB_HEIGHT, JunctionGeom, NetworkGeometry, NodeKind, sample_line};
+use crate::geometry::{CURB_HEIGHT, GeometryChange, JunctionGeom, NetworkGeometry, NodeKind, sample_line};
 use crate::network::{NodeId, RoadNetwork, SegmentId};
 use crate::rules::{self, Arrows, JunctionControl, LaneRestriction, LegControl, RIGHT, STRAIGHT, SignalProgram, UTURN};
 use glam::{Vec2, Vec3};
@@ -175,6 +175,51 @@ pub struct LaneGraph {
     /// For each road cell, car lanes passing it and the arc length nearest the cell center.
     pub cell_lanes: BTreeMap<Cell, Vec<(LaneId, f32)>>,
     pub parking: Vec<ParkingSpot>,
+    /// Highest speed limit of any lane (m/s), for routing heuristics.
+    #[serde(default)]
+    pub max_speed: f32,
+    /// Coarse routing graph (derived).
+    #[serde(skip)]
+    pub roads: crate::routing::RoadGraph,
+    /// Lanes whose `next` contains each lane (derived).
+    #[serde(skip)]
+    pub prev: Vec<Vec<LaneId>>,
+    /// Where each segment's and node's lanes sit, for incremental rebuilds.
+    #[serde(skip)]
+    pieces: Pieces,
+    #[serde(skip)]
+    scratch_map: Vec<LaneId>,
+    /// Unique id of this build (0 = not built).
+    #[serde(skip)]
+    generation: u64,
+    /// For a [`rebuild`](Self::rebuild): the generation it started from and the
+    /// new id of each old lane it reused unchanged (`LaneId::MAX` if rebuilt).
+    #[serde(skip)]
+    reused: Option<(u64, Vec<LaneId>)>,
+}
+
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Debug, Default)]
+struct Pieces {
+    segs: BTreeMap<SegmentId, SegPiece>,
+    nodes: BTreeMap<NodeId, NodePiece>,
+}
+
+#[derive(Clone, Debug)]
+struct SegPiece {
+    lanes: std::ops::Range<u32>,
+    parking: std::ops::Range<u32>,
+    groups: SegLanes,
+    /// Cell → lane entries the segment added, in order.
+    cells: Vec<(Cell, LaneId, f32)>,
+}
+
+#[derive(Clone, Debug)]
+struct NodePiece {
+    /// Connectors built at the node.
+    lanes: std::ops::Range<u32>,
+    junction: Option<u32>,
 }
 
 fn cubic(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
@@ -232,7 +277,7 @@ fn lane_specs(sec: &Section) -> (Vec<LaneSpec>, Vec<usize>) {
 }
 
 /// Lanes of one segment, grouped by (mode, forward), each ordered from the curb.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct SegLanes {
     groups: BTreeMap<(LaneMode, bool), Vec<LaneId>>,
     /// Sidewalk lanes: (offset from centerline at `a`, forward id, backward id).
@@ -251,129 +296,76 @@ impl SegLanes {
 
 impl LaneGraph {
     pub fn build(net: &RoadNetwork, cat: &RoadCatalog, geom: &NetworkGeometry) -> Self {
+        Self::assemble(net, cat, geom, None)
+    }
+
+    /// Rebuild after a network edit, reusing the lanes of every segment and node
+    /// the geometry update left untouched (`change`). The result equals
+    /// [`build`](Self::build): reused pieces are copied in the same order with
+    /// renumbered ids.
+    pub fn rebuild(
+        old: &LaneGraph,
+        net: &RoadNetwork,
+        cat: &RoadCatalog,
+        geom: &NetworkGeometry,
+        change: &GeometryChange,
+    ) -> Self {
+        if old.pieces.segs.is_empty() && !old.lanes.is_empty() {
+            return Self::build(net, cat, geom);
+        }
+        // Segments with moved trims get new lanes, so the nodes at their other ends
+        // must rebuild their connectors too.
+        let mut scope = change.clone();
+        for &sid in &change.trimmed {
+            let seg = net.segment(sid);
+            scope.segs.insert(sid);
+            scope.nodes.extend([seg.a, seg.b]);
+        }
+        let mut g = Self::assemble(net, cat, geom, Some((old, &scope)));
+        g.reused = Some((old.generation, std::mem::take(&mut g.scratch_map)));
+        g
+    }
+
+    /// If this graph was rebuilt from `old` and kept `lane` unchanged, its new id.
+    /// `None` if the lane was rebuilt, or the graphs are unrelated.
+    pub fn reused_id(&self, old: &LaneGraph, lane: LaneId) -> Option<LaneId> {
+        match &self.reused {
+            Some((gen_, map)) if *gen_ == old.generation && old.generation != 0 => {
+                map.get(lane as usize).copied().filter(|&n| n != LaneId::MAX)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether [`reused_id`](Self::reused_id) applies to lanes of `old`.
+    pub fn rebuilt_from(&self, old: &LaneGraph) -> bool {
+        matches!(&self.reused, Some((g, _)) if *g == old.generation && old.generation != 0)
+    }
+
+    fn assemble(
+        net: &RoadNetwork,
+        cat: &RoadCatalog,
+        geom: &NetworkGeometry,
+        reuse: Option<(&LaneGraph, &GeometryChange)>,
+    ) -> Self {
         let mut g = LaneGraph::default();
+        // Old lane id → new lane id, for reused pieces.
+        let mut map = vec![LaneId::MAX; reuse.map_or(0, |(o, _)| o.lanes.len())];
         let mut seg_lanes: BTreeMap<SegmentId, SegLanes> = BTreeMap::new();
         for (&sid, sg) in &geom.segs {
-            let seg = net.segment(sid);
-            let base = cat.base_of(seg.preset);
-            let seg_cfg = net.rules.segment(sid);
-            let speed = seg_cfg.and_then(|c| c.speed_kmh).unwrap_or(base.speed_kmh) / 3.6;
-            let mut out = SegLanes::default();
-            let sec0 = geom.section_at(net, cat, sid, sg.line[0].dir);
-            let (specs, parking) = lane_specs(&sec0);
-            // Curb order within each (mode, direction) group.
-            let mut order: BTreeMap<(LaneMode, bool), Vec<usize>> = BTreeMap::new();
-            for (k, sp) in specs.iter().enumerate() {
-                order.entry((sp.mode, sp.forward)).or_default().push(k);
-            }
-            let offset = |sp: &LaneSpec| {
-                let st = sec0.strips[sp.strip];
-                (st.left + st.right) * 0.5 + sp.shift
+            let (lanes0, parking0) = (g.lanes.len() as u32, g.parking.len() as u32);
+            let reused = reuse.filter(|(old, ch)| !ch.segs.contains(&sid) && old.pieces.segs.contains_key(&sid));
+            let (out, cells) = match reused {
+                Some((old, _)) => g.copy_segment(old, sid, &mut map),
+                None => g.build_segment(net, cat, geom, sid, sg),
             };
-            for ((_, fwd), list) in order.iter_mut() {
-                list.sort_by(|&a, &b| {
-                    let (oa, ob) = (offset(&specs[a]), offset(&specs[b]));
-                    if *fwd { oa.total_cmp(&ob) } else { ob.total_cmp(&oa) }
-                });
-            }
-            let walk_range = (sg.trim_a, sg.length - sg.trim_b);
-            let drive_range = (sg.lane_trim_a, sg.length - sg.lane_trim_b);
-            for ((mode, fwd), list) in &order {
-                let (s0, s1) = if *mode == LaneMode::Pedestrian { walk_range } else { drive_range };
-                if s1 - s0 < 0.5 {
-                    continue;
-                }
-                let mut stops = vec![s0];
-                stops.extend(sg.line.iter().map(|c| c.s).filter(|&s| s > s0 + 0.05 && s < s1 - 0.05));
-                stops.push(s1);
-                let mut ids = vec![];
-                for (idx, &k) in list.iter().enumerate() {
-                    let sp = specs[k];
-                    let mut pts: Vec<Vec3> = stops
-                        .iter()
-                        .map(|&s| {
-                            let (p, d) = sample_line(&sg.line, s);
-                            let sec = geom.section_at(net, cat, sid, d);
-                            let st = sec.strips.get(sp.strip).copied().unwrap_or(sec0.strips[sp.strip]);
-                            let off = (st.left + st.right) * 0.5 + sp.shift;
-                            (p + d.perp() * off).extend(net.elevation_at(sid, s, sg.length) + sp.lift)
-                        })
-                        .collect();
-                    if !fwd {
-                        pts.reverse();
-                    }
-                    let id = g.lanes.len() as LaneId;
-                    let narrow = sg.content_f > 0.5;
-                    let speed_limit = match mode {
-                        LaneMode::Car | LaneMode::Tram => speed * if narrow { 0.9 } else { 1.0 },
-                        LaneMode::Bike => speed.min(6.0),
-                        LaneMode::Pedestrian => 1.4,
-                    };
-                    let restriction = if *mode == LaneMode::Car {
-                        seg_cfg.and_then(|c| c.restrictions.get(&(*fwd, idx as u8)).copied()).unwrap_or_default()
-                    } else {
-                        LaneRestriction::None
-                    };
-                    g.lanes.push(Lane {
-                        kind: LaneKind::Segment { segment: sid, forward: *fwd, index: idx as u8 },
-                        mode: *mode,
-                        restriction,
-                        path: Polyline::new(pts),
-                        speed_limit,
-                        next: vec![],
-                        end_junction: None,
-                        end_leg: 0,
-                        left: None,
-                        right: None,
-                    });
-                    if *mode == LaneMode::Car && restriction == LaneRestriction::None {
-                        let path = &g.lanes[id as usize].path;
-                        for c in &sg.footprint {
-                            let s = path.project(c.center());
-                            g.cell_lanes.entry(*c).or_default().push((id, s));
-                        }
-                    }
-                    ids.push(id);
-                }
-                if *mode == LaneMode::Car {
-                    for w in ids.windows(2) {
-                        g.lanes[w[0] as usize].left = Some(w[1]);
-                        g.lanes[w[1] as usize].right = Some(w[0]);
-                    }
-                }
-                out.groups.insert((*mode, *fwd), ids);
-            }
-            // Pair sidewalk lanes (same strip, both directions) by curb order.
-            if let (Some(f), Some(b)) = (order.get(&(LaneMode::Pedestrian, true)), order.get(&(LaneMode::Pedestrian, false))) {
-                let (fi, bi) = (out.get(LaneMode::Pedestrian, true).to_vec(), out.get(LaneMode::Pedestrian, false).to_vec());
-                for (k, &fk) in f.iter().enumerate() {
-                    if let Some(kb) = b.iter().position(|&x| specs[x].strip == specs[fk].strip)
-                        && k < fi.len()
-                        && kb < bi.len()
-                    {
-                        out.sidewalks.push((offset(&specs[fk]), fi[k], bi[kb]));
-                    }
-                }
-            }
-            // Parking spots every 6 m along parking strips.
-            for &pi in &parking {
-                let mut s = drive_range.0 + 3.0;
-                while s < drive_range.1 - 3.0 {
-                    let (p, d) = sample_line(&sg.line, s);
-                    let sec = geom.section_at(net, cat, sid, d);
-                    if let Some(st) = sec.strips.get(pi) {
-                        let off = (st.left + st.right) * 0.5;
-                        let fwd = off < 0.0;
-                        let dir = if fwd { d } else { -d };
-                        g.parking.push(ParkingSpot {
-                            segment: sid,
-                            pos: (p + d.perp() * off).extend(net.elevation_at(sid, s, sg.length)),
-                            dir: dir.extend(0.0),
-                        });
-                    }
-                    s += 6.0;
-                }
-            }
+            let piece = SegPiece {
+                lanes: lanes0..g.lanes.len() as u32,
+                parking: parking0..g.parking.len() as u32,
+                groups: out.clone(),
+                cells,
+            };
+            g.pieces.segs.insert(sid, piece);
             seg_lanes.insert(sid, out);
         }
         // Map junction-area cells to the lanes of their legs too, so lots there can connect.
@@ -398,9 +390,263 @@ impl LaneGraph {
         }
 
         for (&nid, jg) in &geom.nodes {
-            g.build_node(nid, jg, &seg_lanes);
+            let (lanes0, junctions0) = (g.lanes.len() as u32, g.junctions.len() as u32);
+            match reuse.filter(|(old, ch)| !ch.nodes.contains(&nid) && old.pieces.nodes.contains_key(&nid)) {
+                Some((old, _)) => g.copy_node(old, net, nid, &mut map),
+                None => g.build_node(nid, jg, &seg_lanes),
+            }
+            let junction = (g.junctions.len() as u32 > junctions0).then_some(junctions0);
+            g.pieces.nodes.insert(nid, NodePiece { lanes: lanes0..g.lanes.len() as u32, junction });
+        }
+        g.max_speed = g.lanes.iter().map(|l| l.speed_limit).fold(1.0, f32::max);
+        g.roads = crate::routing::RoadGraph::build(&g);
+        g.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.scratch_map = map;
+        g.prev = vec![vec![]; g.lanes.len()];
+        for (i, l) in g.lanes.iter().enumerate() {
+            for &n in &l.next {
+                g.prev[n as usize].push(i as LaneId);
+            }
         }
         g
+    }
+
+    /// Lanes and parking spots of one segment (appended), its lane groups, and
+    /// the cell → lane entries it added, in order.
+    fn build_segment(
+        &mut self,
+        net: &RoadNetwork,
+        cat: &RoadCatalog,
+        geom: &NetworkGeometry,
+        sid: SegmentId,
+        sg: &crate::geometry::SegGeom,
+    ) -> (SegLanes, Vec<(Cell, LaneId, f32)>) {
+        let mut cells = vec![];
+        let seg = net.segment(sid);
+        let base = cat.base_of(seg.preset);
+        let seg_cfg = net.rules.segment(sid);
+        let speed = seg_cfg.and_then(|c| c.speed_kmh).unwrap_or(base.speed_kmh) / 3.6;
+        let mut out = SegLanes::default();
+        let sec0 = geom.section_at(net, cat, sid, sg.line[0].dir);
+        let (specs, parking) = lane_specs(&sec0);
+        // Curb order within each (mode, direction) group.
+        let mut order: BTreeMap<(LaneMode, bool), Vec<usize>> = BTreeMap::new();
+        for (k, sp) in specs.iter().enumerate() {
+            order.entry((sp.mode, sp.forward)).or_default().push(k);
+        }
+        let offset = |sp: &LaneSpec| {
+            let st = sec0.strips[sp.strip];
+            (st.left + st.right) * 0.5 + sp.shift
+        };
+        for ((_, fwd), list) in order.iter_mut() {
+            list.sort_by(|&a, &b| {
+                let (oa, ob) = (offset(&specs[a]), offset(&specs[b]));
+                if *fwd { oa.total_cmp(&ob) } else { ob.total_cmp(&oa) }
+            });
+        }
+        // Sections depend only on the direction's diagonality: compute each once.
+        let mut secs: Vec<(f32, crate::catalog::Section)> = vec![];
+        let walk_range = (sg.trim_a, sg.length - sg.trim_b);
+        let drive_range = (sg.lane_trim_a, sg.length - sg.lane_trim_b);
+        for ((mode, fwd), list) in &order {
+            let (s0, s1) = if *mode == LaneMode::Pedestrian { walk_range } else { drive_range };
+            if s1 - s0 < 0.5 {
+                continue;
+            }
+            let mut stops = vec![s0];
+            stops.extend(sg.line.iter().map(|c| c.s).filter(|&s| s > s0 + 0.05 && s < s1 - 0.05));
+            stops.push(s1);
+            let samples: Vec<(Vec2, Vec2, usize, f32)> = stops
+                .iter()
+                .map(|&s| {
+                    let (p, d) = sample_line(&sg.line, s);
+                    let key = crate::network::diagonality(d);
+                    let k = match secs.iter().position(|(x, _)| (x - key).abs() < 1e-4) {
+                        Some(k) => k,
+                        None => {
+                            secs.push((key, geom.section_at(net, cat, sid, d)));
+                            secs.len() - 1
+                        }
+                    };
+                    (p, d, k, net.elevation_at(sid, s, sg.length))
+                })
+                .collect();
+            let mut ids = vec![];
+            for (idx, &k) in list.iter().enumerate() {
+                let sp = specs[k];
+                let mut pts: Vec<Vec3> = samples
+                    .iter()
+                    .map(|&(p, d, k, z)| {
+                        let st = secs[k].1.strips.get(sp.strip).copied().unwrap_or(sec0.strips[sp.strip]);
+                        let off = (st.left + st.right) * 0.5 + sp.shift;
+                        (p + d.perp() * off).extend(z + sp.lift)
+                    })
+                    .collect();
+                if !fwd {
+                    pts.reverse();
+                }
+                let id = self.lanes.len() as LaneId;
+                let narrow = sg.content_f > 0.5;
+                let speed_limit = match mode {
+                    LaneMode::Car | LaneMode::Tram => speed * if narrow { 0.9 } else { 1.0 },
+                    LaneMode::Bike => speed.min(6.0),
+                    LaneMode::Pedestrian => 1.4,
+                };
+                let restriction = if *mode == LaneMode::Car {
+                    seg_cfg.and_then(|c| c.restrictions.get(&(*fwd, idx as u8)).copied()).unwrap_or_default()
+                } else {
+                    LaneRestriction::None
+                };
+                self.lanes.push(Lane {
+                    kind: LaneKind::Segment { segment: sid, forward: *fwd, index: idx as u8 },
+                    mode: *mode,
+                    restriction,
+                    path: Polyline::new(pts),
+                    speed_limit,
+                    next: vec![],
+                    end_junction: None,
+                    end_leg: 0,
+                    left: None,
+                    right: None,
+                });
+                if *mode == LaneMode::Car && restriction == LaneRestriction::None {
+                    let path = &self.lanes[id as usize].path;
+                    for c in &sg.footprint {
+                        let s = path.project(c.center());
+                        self.cell_lanes.entry(*c).or_default().push((id, s));
+                        cells.push((*c, id, s));
+                    }
+                }
+                ids.push(id);
+            }
+            if *mode == LaneMode::Car {
+                for w in ids.windows(2) {
+                    self.lanes[w[0] as usize].left = Some(w[1]);
+                    self.lanes[w[1] as usize].right = Some(w[0]);
+                }
+            }
+            out.groups.insert((*mode, *fwd), ids);
+        }
+        // Pair sidewalk lanes (same strip, both directions) by curb order.
+        if let (Some(f), Some(b)) = (order.get(&(LaneMode::Pedestrian, true)), order.get(&(LaneMode::Pedestrian, false))) {
+            let (fi, bi) = (out.get(LaneMode::Pedestrian, true).to_vec(), out.get(LaneMode::Pedestrian, false).to_vec());
+            for (k, &fk) in f.iter().enumerate() {
+                if let Some(kb) = b.iter().position(|&x| specs[x].strip == specs[fk].strip)
+                    && k < fi.len()
+                    && kb < bi.len()
+                {
+                    out.sidewalks.push((offset(&specs[fk]), fi[k], bi[kb]));
+                }
+            }
+        }
+        // Parking spots every 6 m along parking strips.
+        for &pi in &parking {
+            let mut s = drive_range.0 + 3.0;
+            while s < drive_range.1 - 3.0 {
+                let (p, d) = sample_line(&sg.line, s);
+                let key = crate::network::diagonality(d);
+                let k = match secs.iter().position(|(x, _)| (x - key).abs() < 1e-4) {
+                    Some(k) => k,
+                    None => {
+                        secs.push((key, geom.section_at(net, cat, sid, d)));
+                        secs.len() - 1
+                    }
+                };
+                if let Some(st) = secs[k].1.strips.get(pi) {
+                    let off = (st.left + st.right) * 0.5;
+                    let fwd = off < 0.0;
+                    let dir = if fwd { d } else { -d };
+                    self.parking.push(ParkingSpot {
+                        segment: sid,
+                        pos: (p + d.perp() * off).extend(net.elevation_at(sid, s, sg.length)),
+                        dir: dir.extend(0.0),
+                    });
+                }
+                s += 6.0;
+            }
+        }
+        (out, cells)
+    }
+
+    /// Copy an unchanged segment's lanes, parking and cell entries from `old`.
+    /// `next` and junction ends are left for the end nodes to set.
+    fn copy_segment(&mut self, old: &LaneGraph, sid: SegmentId, map: &mut [LaneId]) -> (SegLanes, Vec<(Cell, LaneId, f32)>) {
+        let piece = &old.pieces.segs[&sid];
+        let base = self.lanes.len() as LaneId;
+        let shift = |id: LaneId| id - piece.lanes.start + base;
+        for k in piece.lanes.clone() {
+            map[k as usize] = shift(k);
+            let mut l = old.lanes[k as usize].clone();
+            l.next.clear();
+            l.end_junction = None;
+            l.end_leg = 0;
+            l.left = l.left.map(shift);
+            l.right = l.right.map(shift);
+            self.lanes.push(l);
+        }
+        self.parking.extend_from_slice(&old.parking[piece.parking.start as usize..piece.parking.end as usize]);
+        let cells: Vec<(Cell, LaneId, f32)> = piece.cells.iter().map(|&(c, id, s)| (c, shift(id), s)).collect();
+        for &(c, id, s) in &cells {
+            self.cell_lanes.entry(c).or_default().push((id, s));
+        }
+        let mut groups = piece.groups.clone();
+        for ids in groups.groups.values_mut() {
+            ids.iter_mut().for_each(|id| *id = shift(*id));
+        }
+        for sw in &mut groups.sidewalks {
+            (sw.1, sw.2) = (shift(sw.1), shift(sw.2));
+        }
+        (groups, cells)
+    }
+
+    /// Copy an unchanged node's connectors and junction from `old`, and restore
+    /// the links of the lanes arriving at it. Its segments are unchanged too
+    /// (a changed segment marks both end nodes), so they were copied already.
+    fn copy_node(&mut self, old: &LaneGraph, net: &RoadNetwork, nid: NodeId, map: &mut [LaneId]) {
+        let piece = &old.pieces.nodes[&nid];
+        let base = self.lanes.len() as LaneId;
+        let ji = self.junctions.len() as u32;
+        for k in piece.lanes.clone() {
+            map[k as usize] = k - piece.lanes.start + base;
+        }
+        let m = |id: LaneId| map[id as usize];
+        let mj = |j: u32| if Some(j) == piece.junction { ji } else { j };
+        for k in piece.lanes.clone() {
+            let mut l = old.lanes[k as usize].clone();
+            if let LaneKind::Connector { junction, from, to, turn } = l.kind {
+                l.kind = LaneKind::Connector { junction: mj(junction), from: m(from), to: m(to), turn };
+            }
+            l.next.iter_mut().for_each(|id| *id = m(*id));
+            l.end_junction = l.end_junction.map(mj);
+            l.left = l.left.map(m);
+            l.right = l.right.map(m);
+            self.lanes.push(l);
+        }
+        // Lanes of the node's segments that end here.
+        for &sid in net.node_segments(nid) {
+            let seg = net.segment(sid);
+            for k in old.pieces.segs[&sid].lanes.clone() {
+                let ol = &old.lanes[k as usize];
+                let LaneKind::Segment { forward, .. } = ol.kind else { continue };
+                if (if forward { seg.b } else { seg.a }) != nid {
+                    continue;
+                }
+                let next: Vec<LaneId> = ol.next.iter().map(|&id| m(id)).collect();
+                let l = &mut self.lanes[m(k) as usize];
+                l.next = next;
+                l.end_junction = ol.end_junction.map(mj);
+                l.end_leg = ol.end_leg;
+            }
+        }
+        if let Some(oj) = piece.junction {
+            let mut j = old.junctions[oj as usize].clone();
+            for leg in &mut j.legs {
+                leg.incoming.iter_mut().for_each(|id| *id = m(*id));
+            }
+            j.connectors.iter_mut().for_each(|id| *id = m(*id));
+            j.other.iter_mut().for_each(|id| *id = m(*id));
+            self.junctions.push(j);
+        }
     }
 
     fn connect(&mut self, ji: u32, from: LaneId, to: LaneId, turn: Arrows, shape: ConnShape) -> LaneId {
@@ -541,15 +787,27 @@ impl LaneGraph {
         }
         let conns = &junction.connectors;
         let mut conflicts = vec![vec![]; conns.len()];
+        // Bounding boxes rule out most pairs before the segment-by-segment test.
+        let boxes: Vec<(Vec2, Vec2)> = conns
+            .iter()
+            .map(|&c| {
+                let pts = &self.lanes[c as usize].path.points;
+                pts.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), p| {
+                    (lo.min(p.truncate()), hi.max(p.truncate()))
+                })
+            })
+            .collect();
         for a in 0..conns.len() {
             for b in (a + 1)..conns.len() {
+                let overlap = boxes[a].0.cmple(boxes[b].1).all() && boxes[b].0.cmple(boxes[a].1).all();
                 let (LaneKind::Connector { from: fa, to: ta, .. }, LaneKind::Connector { from: fb, to: tb, .. }) =
                     (&self.lanes[conns[a] as usize].kind, &self.lanes[conns[b] as usize].kind)
                 else {
                     unreachable!()
                 };
                 let conflict = fa != fb
-                    && (ta == tb || polylines_cross(&self.lanes[conns[a] as usize].path, &self.lanes[conns[b] as usize].path));
+                    && (ta == tb
+                        || overlap && polylines_cross(&self.lanes[conns[a] as usize].path, &self.lanes[conns[b] as usize].path));
                 if conflict {
                     conflicts[a].push(b as u16);
                     conflicts[b].push(a as u16);
@@ -658,7 +916,8 @@ impl LaneGraph {
     }
 
     /// Key → id for every lane.
-    pub fn key_index(&self) -> BTreeMap<LaneKey, LaneId> {
+    pub fn key_index(&self) -> std::collections::HashMap<LaneKey, LaneId> {
+        // Lookups only (never iterated), so hash order can't affect results.
         (0..self.lanes.len() as LaneId).map(|id| (self.key(id), id)).collect()
     }
 

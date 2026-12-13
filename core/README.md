@@ -43,7 +43,8 @@ cargo test --workspace
 
 ## Known prototype limits
 
-- Road edits rebuild the whole lane graph; vehicles are carried over by lane key (re-routed if their path changed).
+- Routing ignores congestion: at high densities queues spill back into gridlock, and vehicles waiting over 90 s are removed.
+- Stress mode: `ISOPOLIS_STRESS=40,30000 cargo run --release -p isopolis-prototype` starts a 40×40 grid city with 30k random trips.
 - Buildings are placeholder boxes; lit sprites, lots and parking come in Phase 1–2 (see `docs/08-roadmap.md`).
 - Only cars are simulated; bike, tram and pedestrian lanes exist in the lane graph but nobody uses them yet.
 - Props are built from simple shapes; real models come with the art pipeline.

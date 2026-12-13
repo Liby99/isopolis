@@ -282,6 +282,10 @@ impl RoadNetwork {
         self.segments.len()
     }
 
+    pub fn has_node(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
     pub fn node_at(&self, p: HalfPos) -> Option<NodeId> {
         self.by_pos.get(&p).copied()
     }

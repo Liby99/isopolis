@@ -64,6 +64,8 @@ pub fn build_props(net: &RoadNetwork, cat: &RoadCatalog, geom: &NetworkGeometry)
     // Along strips.
     for (&sid, sg) in &geom.segs {
         let sec0 = geom.section_at(net, cat, sid, sg.line[0].dir);
+        // Sections depend only on the direction's diagonality: compute each once.
+        let mut secs: Vec<(f32, crate::catalog::Section)> = vec![];
         for (k, st0) in sec0.strips.iter().enumerate() {
             let SectionKind::Fill(kind, role) = st0.kind else { continue };
             for rule in &cat.prop_rules {
@@ -80,7 +82,15 @@ pub fn build_props(net: &RoadNetwork, cat: &RoadCatalog, geom: &NetworkGeometry)
                 while s <= hi {
                     if s >= lo {
                         let (p, d) = sample_line(&sg.line, s);
-                        let sec = geom.section_at(net, cat, sid, d);
+                        let key = crate::network::diagonality(d);
+                        let ki = match secs.iter().position(|(x, _)| (x - key).abs() < 1e-4) {
+                            Some(ki) => ki,
+                            None => {
+                                secs.push((key, geom.section_at(net, cat, sid, d)));
+                                secs.len() - 1
+                            }
+                        };
+                        let sec = &secs[ki].1;
                         if let Some(st) = sec.strips.get(k).filter(|x| x.kind == st0.kind) {
                             let (inner, outer) =
                                 if st.left.abs() < st.right.abs() { (st.left, st.right) } else { (st.right, st.left) };

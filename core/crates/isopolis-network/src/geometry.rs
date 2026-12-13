@@ -25,7 +25,7 @@ pub enum NodeKind {
 }
 
 /// One road arriving at a node, oriented away from the node.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Leg {
     pub seg: SegmentId,
     /// The node is the segment's `a` end.
@@ -55,7 +55,7 @@ pub struct Leg {
     pub control: LegControl,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JunctionGeom {
     pub node: NodeId,
     pub kind: NodeKind,
@@ -73,7 +73,7 @@ pub struct JunctionGeom {
     pub control: ResolvedControl,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SegGeom {
     pub line: Vec<CenterPoint>,
     pub length: f32,
@@ -86,7 +86,7 @@ pub struct SegGeom {
     pub footprint: Vec<Cell>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkGeometry {
     pub segs: BTreeMap<SegmentId, SegGeom>,
     pub nodes: BTreeMap<NodeId, JunctionGeom>,
@@ -197,27 +197,92 @@ pub fn sample_line(line: &[CenterPoint], s: f32) -> (Vec2, Vec2) {
     (a.p.lerp(b.p, t), a.dir.lerp(b.dir, t).normalize_or(a.dir))
 }
 
+/// Segments and nodes whose geometry an update recomputed (present in the new network).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GeometryChange {
+    pub segs: BTreeSet<SegmentId>,
+    pub nodes: BTreeSet<NodeId>,
+    /// Unchanged segments whose trims a recomputed node moved (their lanes change).
+    pub trimmed: BTreeSet<SegmentId>,
+}
+
+impl GeometryChange {
+    /// Combine with a later change (applied on top of this one).
+    pub fn merge(&mut self, later: GeometryChange) {
+        self.segs.extend(later.segs);
+        self.nodes.extend(later.nodes);
+        self.trimmed.extend(later.trimmed);
+        self.trimmed.retain(|s| !self.segs.contains(s));
+    }
+}
+
 impl NetworkGeometry {
     pub fn build(net: &RoadNetwork, cat: &RoadCatalog) -> Self {
         let mut g = NetworkGeometry::default();
-        for (id, _) in net.segments() {
+        let segs: BTreeSet<SegmentId> = net.segments().map(|(id, _)| id).collect();
+        let nodes: BTreeSet<NodeId> = net.nodes().map(|(id, _)| id).collect();
+        g.rebuild_parts(net, cat, &mut GeometryChange { segs, nodes, ..Default::default() });
+        g
+    }
+
+    /// Bring the geometry built for `old` up to date with `new`, recomputing only
+    /// what changed: segments that differ (or whose configuration differs), nodes
+    /// that differ, and the end nodes of changed or removed segments. A node's
+    /// geometry depends only on the node, its configuration and its segments, so
+    /// the result equals a full [`build`](Self::build) of `new`.
+    pub fn update(&mut self, old: &RoadNetwork, new: &RoadNetwork, cat: &RoadCatalog) -> GeometryChange {
+        let mut ch = GeometryChange::default();
+        for (id, s) in &new.segments {
+            if old.segments.get(id) != Some(s) || old.rules.segment(*id) != new.rules.segment(*id) {
+                ch.segs.insert(*id);
+                ch.nodes.extend([s.a, s.b]);
+            }
+        }
+        for (id, s) in &old.segments {
+            if !new.segments.contains_key(id) {
+                self.segs.remove(id);
+                ch.nodes.extend([s.a, s.b].into_iter().filter(|n| new.has_node(*n)));
+            }
+        }
+        for (id, n) in new.nodes() {
+            if !old.has_node(id)
+                || old.node(id) != n
+                || old.node_segments(id) != new.node_segments(id)
+                || old.rules.junction(id) != new.rules.junction(id)
+            {
+                ch.nodes.insert(id);
+            }
+        }
+        let gone: Vec<NodeId> = self.nodes.keys().copied().filter(|n| !new.has_node(*n)).collect();
+        for n in gone {
+            self.nodes.remove(&n);
+        }
+        self.rebuild_parts(new, cat, &mut ch);
+        ch
+    }
+
+    /// Recompute the given segments and nodes (the end nodes of every listed
+    /// segment must be listed too), then the road cells.
+    fn rebuild_parts(&mut self, net: &RoadNetwork, cat: &RoadCatalog, ch: &mut GeometryChange) {
+        for &id in &ch.segs {
             let line = net.centerline(id);
             let length = line.last().map(|c| c.s).unwrap_or(0.0);
             let content_f = line.iter().map(|c| diagonality(c.dir)).fold(0.0, f32::max);
             let footprint = net.segment_footprint(id, cat);
-            g.segs.insert(
+            self.segs.insert(
                 id,
                 SegGeom { line, length, content_f, trim_a: 0.0, trim_b: 0.0, lane_trim_a: 0.0, lane_trim_b: 0.0, footprint },
             );
         }
-        for (nid, node) in net.nodes() {
-            let jg = g.build_node(net, cat, nid, node.elevation);
-            g.nodes.insert(nid, jg);
+        for &nid in &ch.nodes {
+            let jg = self.build_node(net, cat, nid, net.node(nid).elevation);
+            self.nodes.insert(nid, jg);
         }
         // Write trims back to segments.
-        for jg in g.nodes.values() {
-            for leg in &jg.legs {
-                let sg = g.segs.get_mut(&leg.seg).expect("segment");
+        for nid in &ch.nodes {
+            for leg in &self.nodes[nid].legs {
+                let sg = self.segs.get_mut(&leg.seg).expect("segment");
+                let before = (sg.trim_a, sg.lane_trim_a, sg.trim_b, sg.lane_trim_b);
                 if leg.at_a {
                     sg.trim_a = leg.trim;
                     sg.lane_trim_a = leg.lane_trim;
@@ -225,20 +290,22 @@ impl NetworkGeometry {
                     sg.trim_b = leg.trim;
                     sg.lane_trim_b = leg.lane_trim;
                 }
+                if before != (sg.trim_a, sg.lane_trim_a, sg.trim_b, sg.lane_trim_b) && !ch.segs.contains(&leg.seg) {
+                    ch.trimmed.insert(leg.seg);
+                }
             }
         }
         // Junction shapes need final trims; build them now.
-        let ids: Vec<NodeId> = g.nodes.keys().copied().collect();
-        for nid in ids {
-            g.shape_node(net, nid);
+        for &nid in &ch.nodes {
+            self.shape_node(net, nid);
         }
-        for sg in g.segs.values() {
-            g.road_cells.extend(sg.footprint.iter().copied());
+        self.road_cells.clear();
+        for sg in self.segs.values() {
+            self.road_cells.extend(sg.footprint.iter().copied());
         }
-        for jg in g.nodes.values() {
-            g.road_cells.extend(jg.footprint.iter().copied());
+        for jg in self.nodes.values() {
+            self.road_cells.extend(jg.footprint.iter().copied());
         }
-        g
     }
 
     /// Section of a segment at a centerline direction, relative to `a → b`.
@@ -1257,5 +1324,82 @@ mod acute_junctions {
             assert!(l.trim > 8.0 && l.trim < 18.0, "trim {:.1} on leg {:?}", l.trim, l.dir);
         }
         assert!(g.validate(&net, &net.segments().map(|(id, _)| id).collect::<Vec<_>>()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use crate::network::Piece;
+    use crate::rules::JunctionControl;
+    use crate::{HalfPos, LaneGraph};
+
+    /// A sequence of edits; after each, the incremental geometry and lane graph
+    /// must equal a full rebuild.
+    #[test]
+    fn incremental_rebuild_matches_full() {
+        let cat = RoadCatalog::builtin();
+        let (street, avenue, one_way) =
+            (cat.preset_id("street").unwrap(), cat.preset_id("boulevard").unwrap(), cat.preset_id("one_way").unwrap());
+        let flat = |_: Vec2| 5.0;
+        let p =
+            |a: (i32, i32), b: (i32, i32)| Piece { a: HalfPos::new(a.0, a.1), b: HalfPos::new(b.0, b.1), shape: Shape::Straight };
+        let mut net = RoadNetwork::new();
+        for i in [1, 13, 25, 37] {
+            net.add_pieces(&[p((1, i), (37, i))], street, flat).unwrap();
+            net.add_pieces(&[p((i, 1), (i, 37))], street, flat).unwrap();
+        }
+        let first = net.clone();
+        let mut geom = NetworkGeometry::build(&net, &cat);
+        let mut lanes = LaneGraph::build(&net, &cat, &geom);
+        type Edit = Box<dyn Fn(&mut RoadNetwork)>;
+        let edits: Vec<Edit> = vec![
+            Box::new(move |n| {
+                n.add_pieces(&[p((50, 2), (74, 2))], avenue, flat).unwrap();
+            }),
+            Box::new(move |n| {
+                n.add_pieces(&[p((7, 13), (7, 25))], street, flat).unwrap();
+            }),
+            Box::new(move |n| {
+                let sid = n.segments().map(|(id, _)| id).nth(3).unwrap();
+                n.set_preset(sid, one_way);
+            }),
+            Box::new(|n| {
+                let node = n.node_at(HalfPos::new(13, 13)).unwrap();
+                n.rules.edit_junction(node, |j| j.control = Some(JunctionControl::Signals));
+            }),
+            Box::new(|n| {
+                let sid = n.segments().map(|(id, _)| id).nth(5).unwrap();
+                n.rules.edit_segment(sid, |c| c.zones.insert(0, "verge".into()));
+                n.rules.edit_segment(sid, |c| c.speed_kmh = Some(30.0));
+            }),
+            Box::new(|n| {
+                let sid = n.segments().map(|(id, _)| id).nth(2).unwrap();
+                n.remove_segment(sid);
+            }),
+            Box::new(move |n| {
+                n.add_pieces(&[p((49, 25), (61, 37))], street, flat).unwrap();
+            }),
+            // Undo: back to the very first network (ids reappear).
+            Box::new(move |n| *n = first.clone()),
+        ];
+        for (k, edit) in edits.iter().enumerate() {
+            let old = net.clone();
+            edit(&mut net);
+            let change = geom.update(&old, &net, &cat);
+            assert_eq!(geom, NetworkGeometry::build(&net, &cat), "geometry after edit {k}");
+            lanes = LaneGraph::rebuild(&lanes, &net, &cat, &geom, &change);
+            let full = LaneGraph::build(&net, &cat, &geom);
+            let (x, y) = (ron::to_string(&lanes).unwrap(), ron::to_string(&full).unwrap());
+            if x != y {
+                let i = x.bytes().zip(y.bytes()).position(|(a, b)| a != b).unwrap_or(0);
+                let lo = i.saturating_sub(300);
+                panic!(
+                    "lanes after edit {k} differ at {i}:\n inc: {}\nfull: {}",
+                    &x[lo..(i + 200).min(x.len())],
+                    &y[lo..(i + 200).min(y.len())]
+                );
+            }
+        }
     }
 }

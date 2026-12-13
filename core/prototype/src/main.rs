@@ -31,8 +31,23 @@ pub struct Sim {
     pub accumulator: f32,
 }
 
+/// `ISOPOLIS_STRESS=<lines>,<vehicles>`: a large grid city kept full of random trips.
+#[derive(Resource, Clone, Copy)]
+struct Stress {
+    vehicles: usize,
+}
+
 fn main() {
-    let world = World::demo(WorldConfig::default());
+    let stress = std::env::var("ISOPOLIS_STRESS").ok().map(|v| {
+        let mut it = v.split(',').map(|x| x.trim().parse::<usize>().ok());
+        let lines = it.next().flatten().unwrap_or(40);
+        let vehicles = it.next().flatten().unwrap_or(20_000);
+        (lines as u32, vehicles)
+    });
+    let world = match stress {
+        Some((lines, vehicles)) => World::grid_city(lines, vehicles),
+        None => World::demo(WorldConfig::default()),
+    };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title: "Isopolis — prototype".into(), resolution: (1600, 1000).into(), ..default() }),
@@ -42,6 +57,8 @@ fn main() {
         .insert_resource(Sim { world, paused: false, speed: 2.0, accumulator: 0.0 })
         .add_plugins((camera::CameraPlugin, scene::ScenePlugin, tools::ToolsPlugin, props::PropsPlugin))
         .add_systems(Update, step_sim.before(scene::SceneSet))
+        .insert_resource(Stress { vehicles: stress.map_or(0, |s| s.1) })
+        .add_systems(Update, top_up_trips.before(step_sim).run_if(|s: Res<Stress>| s.vehicles > 0))
         .add_systems(Update, autoshot.run_if(|| std::env::var_os("ISOPOLIS_SHOTS").is_some()))
         .run();
 }
@@ -102,6 +119,23 @@ fn autoshot(
             exit.write(AppExit::Success);
         }
         _ => {}
+    }
+}
+
+/// Stress mode: keep the city at its vehicle target with random trips.
+fn top_up_trips(
+    mut sim: ResMut<Sim>,
+    stress: Res<Stress>,
+    time: Res<Time>,
+    diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
+    mut last_log: Local<f32>,
+) {
+    let missing = stress.vehicles.saturating_sub(sim.world.traffic.len());
+    sim.world.spawn_random_trips(missing.min(300));
+    if time.elapsed_secs() - *last_log > 5.0 {
+        *last_log = time.elapsed_secs();
+        let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+        println!("stress: {} vehicles, {fps:.0} fps", sim.world.traffic.len());
     }
 }
 

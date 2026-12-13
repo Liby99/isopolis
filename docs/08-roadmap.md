@@ -18,8 +18,7 @@
     cross-sections; lane arrows and junction control derived from geometry, with overrides (control,
     crosswalks, arrows, priority road, turn restrictions); stop, yield, all-way stop and fixed-time
     signals in the traffic sim; lane changes; vehicles kept across road edits.
-    Still open: rebuilding only the edited part of the network (today: full rebuild, vehicles
-    carried over by lane key), simulating bikes, trams and pedestrians, pedestrian conflicts at crosswalks.
+    Still open: simulating bikes, trams and pedestrians, pedestrian conflicts at crosswalks.
   - Milestone 3 (zones and props) — done: zone contents with fallbacks and per-segment overrides; prop
     catalog with procedural placement (lamps, trees, shrubs, bollards, signs, signals) and manual
     placement/removal; same-width upgrades keep the overrides that still fit and report the rest;
@@ -28,7 +27,18 @@
 - **MCP server** over the command/plan layer; `render_view` via offscreen rendering.
 - Lit sprite pipeline: bake a test building (procedural massing) into G-buffer layers; deferred lighting of sprites with 3D geometry; window lighting from occupancy.
 - Shadow proxies; depth of field.
-- Traffic stress test: 50k vehicles on the new network.
+- Traffic at scale — done:
+  - Edits rebuild only the touched segments and junctions; the result is checked against a full rebuild in tests.
+  - Routing is two-level: a coarse search over (segment, direction) nodes with turn penalties picks a corridor, then lane-level A* runs inside it.
+  - Stress benchmarks are `cargo run --release -p isopolis-traffic --example stress -- <lines> <vehicles> <seconds>` and `-p isopolis-sim --example edit_bench`.
+  - The prototype's stress mode is `ISOPOLIS_STRESS=<lines>,<vehicles>`.
+  - Results:
+    - 50k vehicles step in about 4 ms (40×40 grid) or 5–6 ms (80×80) per 0.1 s tick, and a trip spawns in 0.06–0.25 ms.
+    - An edit with 30k vehicles on the map takes 35–60 ms.
+    - The prototype renders 30k vehicles at 60 fps.
+  - Still open:
+    - Routing ignores congestion, so dense random trips pile onto boulevards and spill back into gridlock. The gridlock breaker then removes those vehicles.
+    - Congestion-aware routing and hierarchical routing are needed past about 15 vehicles per lane-km.
 - Later in the phase: elevated & underground levels, bridges, tunnels.
 - Chunked terrain + GPU height texture + terraform compute.
 - Save/load (persistent state; derived state rebuilt).
